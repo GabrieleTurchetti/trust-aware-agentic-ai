@@ -45,6 +45,33 @@ export const REASON = {
   serviceFound: 'service endpoint found',
   serviceMissing: 'service endpoint missing',
   resolution: 'DID resolution failed',
+  // JWS made with a DID key (jws.ts)
+  signatureValid: 'valid signature',
+  signatureMalformed: 'malformed signature',
+  signatureInvalid: 'invalid signature',
+  signerMismatch: 'signer mismatch',
+  keyNotInDocument: 'key not in DID document',
+  // Agent Cards (cards.ts)
+  cardVerified: 'Agent Card verified',
+  cardUnavailable: 'Agent Card unavailable',
+  cardUnsigned: 'unsigned Agent Card',
+  cardSignature: 'invalid Agent Card signature',
+  cardKey: 'Agent Card key not in DID document',
+  cardBinding: 'Agent Card not bound to DID',
+  cardSkill: 'skill not in Agent Card',
+  // Challenge and signed task requests (challenge.ts)
+  challengeResponse: 'invalid challenge response',
+  holder: 'holder mismatch',
+  requestVerified: 'request verified',
+  requestMissing: 'missing signed request',
+  requestSignature: 'invalid request signature',
+  requestAudience: 'request audience mismatch',
+  requestExpired: 'expired request',
+  requestContent: 'request content mismatch',
+  nonceUnknown: 'unknown nonce',
+  nonceReplayed: 'nonce already used',
+  nonceExpired: 'expired nonce',
+  extensionRequired: 'SSI extension required',
 } as const
 
 export type Reason = (typeof REASON)[keyof typeof REASON]

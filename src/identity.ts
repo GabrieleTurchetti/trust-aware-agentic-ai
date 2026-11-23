@@ -2,7 +2,7 @@
  * DID creation, DID document updates and resolution.
  */
 import type { DIDDocument, IIdentifier, IKey, IService } from '@veramo/core-types'
-import { computeAddress } from 'ethers'
+import { computeAddress, getAddress } from 'ethers'
 import { type Actor, ethrProviderName } from './actor.js'
 
 /**
@@ -34,6 +34,18 @@ export function ethereumAddressOf(identifier: IIdentifier): string {
     throw new Error(`identifier ${identifier.did} is not controlled by a secp256k1 key`)
   }
   return computeAddress('0x' + key.publicKeyHex)
+}
+
+/**
+ * The Ethereum address a did:ethr string stands for, i.e. the ERC-1056
+ * identity: the address itself (`did:ethr:<net>:0x<40 hex>`) or the address
+ * of the public key (`did:ethr:<net>:0x<66 hex>`). `undefined` for any other DID.
+ */
+export function didEthrAddress(did: string): string | undefined {
+  const match = /^did:ethr:(?:[^:]+:)?(0x[0-9a-fA-F]{40}|0x0[23][0-9a-fA-F]{64})$/.exec(did)
+  if (!match) return undefined
+  const id = match[1]!
+  return id.length === 42 ? getAddress(id) : computeAddress(id)
 }
 
 export interface AddServiceOptions {

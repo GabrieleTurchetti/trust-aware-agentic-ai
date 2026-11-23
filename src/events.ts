@@ -7,8 +7,8 @@
  * evaluated later (acceptance rates, latencies, false positives...).
  */
 import { randomBytes } from 'node:crypto'
-import { appendFileSync, mkdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
 
 export type Outcome = 'accepted' | 'rejected'
 
@@ -48,15 +48,26 @@ export interface RecordInput {
   result: CheckResult
 }
 
-export interface EventLogOptions {
-  /** Directory of the JSONL file, created if missing. */
-  dir: string
-  /** File name prefix, e.g. `demo` or `test`. */
-  name: string
+export type EventLogOptions = {
   runId?: string
   /** Do not echo events to the console. */
   quiet?: boolean
-}
+} & (
+  | {
+      /** Directory of a new JSONL file, created if missing. */
+      dir: string
+      /** File name prefix, e.g. `demo` or `test`. */
+      name: string
+    }
+  | {
+      /**
+       * An existing or new JSONL file to append to. Several processes of the
+       * same run (each agent of a scenario) can share one file: every event
+       * is a single append of one line.
+       */
+      file: string
+    }
+)
 
 export class EventLog {
   readonly file: string
@@ -67,9 +78,13 @@ export class EventLog {
   constructor(options: EventLogOptions) {
     this.runId = options.runId ?? randomBytes(4).toString('hex')
     this.quiet = options.quiet ?? false
-    mkdirSync(options.dir, { recursive: true })
-    const stamp = new Date().toISOString().replace(/[:.]/g, '-')
-    this.file = join(options.dir, `${options.name}-${stamp}-${this.runId}.jsonl`)
+    if ('file' in options) {
+      this.file = options.file
+    } else {
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-')
+      this.file = join(options.dir, `${options.name}-${stamp}-${this.runId}.jsonl`)
+    }
+    mkdirSync(dirname(this.file), { recursive: true })
   }
 
   /** Appends the check to the file and prints one readable line. */
@@ -98,17 +113,40 @@ export class EventLog {
     return this.events
   }
 
-  summary(): { total: number; passed: number; failed: number } {
-    const withExpectation = this.events.filter((e) => e.pass !== undefined)
-    const passed = withExpectation.filter((e) => e.pass).length
-    return { total: this.events.length, passed, failed: withExpectation.length - passed }
+  /** Counts of the events recorded by this instance. */
+  summary(): EventSummary {
+    return summarizeEvents(this.events)
   }
 
-  printSummary(): void {
-    const { total, passed, failed } = this.summary()
+  printSummary(summary: EventSummary = this.summary()): void {
+    const { total, passed, failed } = summary
     console.log()
     console.log(`${total} checks, ${passed} as expected, ${failed} unexpected. Events written to ${this.file}`)
   }
+}
+
+export interface EventSummary {
+  total: number
+  /** Events with an expectation whose outcome agreed with it. */
+  passed: number
+  /** Events with an expectation whose outcome did not. */
+  failed: number
+}
+
+export function summarizeEvents(events: readonly CheckEvent[]): EventSummary {
+  const withExpectation = events.filter((e) => e.pass !== undefined)
+  const passed = withExpectation.filter((e) => e.pass).length
+  return { total: events.length, passed, failed: withExpectation.length - passed }
+}
+
+/** Reads every event of a JSONL file, e.g. one written by several processes; optionally of one run only. */
+export function readEvents(file: string, runId?: string): CheckEvent[] {
+  if (!existsSync(file)) return []
+  const events = readFileSync(file, 'utf8')
+    .split('\n')
+    .filter((line) => line.trim() !== '')
+    .map((line) => JSON.parse(line) as CheckEvent)
+  return runId === undefined ? events : events.filter((e) => e.runId === runId)
 }
 
 export function formatEvent(e: CheckEvent): string {

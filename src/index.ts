@@ -1,14 +1,19 @@
 /**
  * Entry point of the `trust-aware-agentic-ai` library: did:ethr identities,
- * Verifiable Credentials, on-chain revocation and verification, independent
- * of A2A for now. Everything a future A2A trust extension needs is exported
- * from here.
+ * Verifiable Credentials, on-chain revocation and verification, signed Agent
+ * Cards, discovery and the SSI challenge. Nothing here depends on an agent
+ * framework: the integration with Google's ADK is the separate entry point
+ * `trust-aware-agentic-ai/adk`.
  */
 export * from './actor.js'
+export * from './cards.js'
 export * from './chain.js'
+export * from './challenge.js'
 export * from './credentials.js'
+export * from './discovery.js'
 export * from './events.js'
 export * from './identity.js'
+export * from './jws.js'
 export * from './status.js'
 export * from './verification.js'
 

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import path from 'node:path'
 import { after, describe, it } from 'node:test'
-import { type CheckResult, EventLog, formatEvent } from 'trust-aware-agentic-ai'
+import { type CheckResult, EventLog, formatEvent, readEvents, summarizeEvents } from 'trust-aware-agentic-ai'
 import { tempDir } from './helpers.js'
 
 const result = (ok: boolean, reason: string, details?: Record<string, unknown>): CheckResult => ({
@@ -41,6 +41,23 @@ describe('event log', () => {
     log.record({ ...check, check: 'no expectation', result: result(false, 'challenge mismatch') })
     assert.deepEqual(log.all.map((event) => event.pass), [true, false, false, undefined])
     assert.deepEqual(log.summary(), { total: 4, passed: 1, failed: 2 })
+  })
+
+  it('lets several writers share one file, read back as a whole or by run', () => {
+    const file = path.join(data.dir, 'shared', 'run.jsonl')
+    const first = new EventLog({ file, runId: 'run-a', quiet: true })
+    const second = new EventLog({ file, runId: 'run-a', quiet: true })
+    const other = new EventLog({ file, runId: 'run-b', quiet: true })
+    assert.equal(first.file, file)
+    first.record({ ...check, check: 'first', expected: 'accepted', result: result(true, 'accepted') })
+    second.record({ ...check, check: 'second', expected: 'rejected', result: result(true, 'accepted') })
+    other.record({ ...check, check: 'other', result: result(false, 'revoked credential') })
+
+    assert.deepEqual(readEvents(file).map((e) => e.check), ['first', 'second', 'other'])
+    const run = readEvents(file, 'run-a')
+    assert.deepEqual(run.map((e) => e.check), ['first', 'second'])
+    assert.deepEqual(summarizeEvents(run), { total: 2, passed: 1, failed: 1 })
+    assert.deepEqual(readEvents(path.join(data.dir, 'missing.jsonl')), [])
   })
 
   it('prints a check as one readable line', () => {

@@ -2,21 +2,39 @@
  * Fixtures shared by the unit tests: temporary directories, actors with a
  * did:ethr, a network that is never contacted, and JWT helpers.
  */
+import { KmsEthereumSigner } from '@veramo/did-provider-ethr'
+import { Contract } from 'ethers'
 import { mkdtempSync, rmSync } from 'node:fs'
+import { createServer, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { type Actor, createActor, createIdentity, type EthrNetwork, type IIdentifier } from 'trust-aware-agentic-ai'
+import {
+  type Actor,
+  controllerKey,
+  createActor,
+  createIdentity,
+  ethereumAddressOf,
+  type EthrNetwork,
+  type IIdentifier,
+} from 'trust-aware-agentic-ai'
 
 /**
  * Ports of the local chains started by the test files that need one. They
  * differ from the ports of examples/veramo_credentials (8545 for its demo,
- * 8546 for its tests), so everything can run at the same time.
+ * 8546 for its tests) and of examples/end_to_end (8560 to 8563), so
+ * everything can run at the same time. HTTP servers use free ports.
  */
 export const TEST_PORTS = {
   chain: 8547,
   identity: 8548,
   status: 8549,
   verification: 8550,
+  jws: 8551,
+  cards: 8552,
+  challenge: 8553,
+  discovery: 8554,
+  adk: 8555,
 } as const
 
 /**
@@ -76,4 +94,51 @@ export function tamperJwt(jwt: string, mutate: (payload: Record<string, any>) =>
   const payload = jwtPayload(jwt)
   mutate(payload)
   return `${header}.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.${signature}`
+}
+
+/** A local HTTP server that serves JSON documents (Agent Cards) at chosen paths, on a free port. */
+export interface JsonServer {
+  baseUrl: string
+  /** Serves `body` at `path`; `undefined` removes it (404). */
+  set(path: string, body: unknown): string
+  close(): Promise<void>
+}
+
+export async function startJsonServer(): Promise<JsonServer> {
+  const documents = new Map<string, unknown>()
+  const server: Server = createServer((req, res) => {
+    const body = documents.get(req.url ?? '')
+    if (body === undefined) {
+      res.writeHead(404).end()
+      return
+    }
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(body))
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+  const baseUrl = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
+  return {
+    baseUrl,
+    set(path, body) {
+      if (body === undefined) documents.delete(path)
+      else documents.set(path, body)
+      return `${baseUrl}${path}`
+    },
+    close: () =>
+      new Promise((resolve) => {
+        server.close(() => resolve())
+        server.closeAllConnections()
+      }),
+  }
+}
+
+/**
+ * Transfers the ownership of a did:ethr to another address (ERC-1056
+ * `changeOwner`), as after a key rotation: the DID document no longer lists
+ * the original public key. The identity must hold some ETH.
+ */
+export async function changeOwner(actor: Actor, identifier: IIdentifier, newOwner: string): Promise<void> {
+  const signer = new KmsEthereumSigner(controllerKey(identifier), { agent: actor.agent }, actor.provider)
+  const registry = new Contract(actor.ethr.registry, ['function changeOwner(address identity, address newOwner)'], signer)
+  const tx = await registry.changeOwner!(ethereumAddressOf(identifier), newOwner)
+  await tx.wait()
 }
