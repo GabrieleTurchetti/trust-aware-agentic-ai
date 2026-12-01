@@ -6,16 +6,22 @@ import {
   type ChainSetup,
   controllerAddressOf,
   controllerKey,
+  createActor,
+  createIdentity,
   ethereumAddressOf,
   fundAddress,
   HARDHAT_ACCOUNT_0,
+  hardhatAccount,
   type IIdentifier,
   REASON,
   resolveDidDocument,
+  resolveDidDocumentAt,
   setupLocalChain,
+  signJws,
+  verifyJws,
   verifyServiceEndpoint,
 } from 'trust-aware-agentic-ai'
-import { closeActors, createActors, TEST_PORTS, type TestActor, tempDir } from './helpers.js'
+import { changeOwner, closeActors, createActors, OFFLINE_NETWORK, TEST_PORTS, type TestActor, tempDir } from './helpers.js'
 
 type Key = IIdentifier['keys'][number]
 
@@ -53,20 +59,68 @@ describe('identity helpers', () => {
   })
 })
 
+describe('Hardhat development accounts', () => {
+  it('derives the accounts of the public mnemonic, #0 being the deployer', () => {
+    const account0 = hardhatAccount(0)
+    assert.equal(account0.address, HARDHAT_ACCOUNT_0.address)
+    assert.equal(account0.privateKey, HARDHAT_ACCOUNT_0.privateKey)
+    assert.equal(account0.publicKey, new SigningKey(HARDHAT_ACCOUNT_0.privateKey).compressedPublicKey)
+    assert.equal(hardhatAccount(1).address, '0x70997970C51812dc3A010C7d01b50e0d17dc79C8')
+    assert.notEqual(hardhatAccount(20).address, hardhatAccount(19).address)
+  })
+
+  it('refuses invalid indexes', () => {
+    for (const index of [-1, 1.5, 2 ** 31]) assert.throws(() => hardhatAccount(index), /invalid account index/)
+  })
+
+  it('gives the same did:ethr at every run when its key is imported', async () => {
+    const data = tempDir('identity-import')
+    const account = hardhatAccount(7)
+    try {
+      const dids: string[] = []
+      for (const name of ['first', 'second']) {
+        const actor = await createActor({ name, dataDir: data.dir, ethr: OFFLINE_NETWORK })
+        try {
+          const identifier = await createIdentity(actor, { alias: name, privateKey: account.privateKey })
+          assert.equal(ethereumAddressOf(identifier), account.address)
+          dids.push(identifier.did)
+        } finally {
+          await actor.close()
+        }
+      }
+      assert.deepEqual(dids, [`did:ethr:development:${account.publicKey}`, `did:ethr:development:${account.publicKey}`])
+    } finally {
+      data.cleanup()
+    }
+  })
+
+  it('refuses a malformed private key', async () => {
+    const data = tempDir('identity-bad-key')
+    const actor = await createActor({ name: 'bad', dataDir: data.dir, ethr: OFFLINE_NETWORK })
+    try {
+      await assert.rejects(createIdentity(actor, { privateKey: '0x1234' }), /0x followed by 64 hex digits/)
+    } finally {
+      await actor.close()
+      data.cleanup()
+    }
+  })
+})
+
 describe('did:ethr on a local chain', { timeout: 120_000 }, () => {
   const data = tempDir('identity')
   const agentCard = { type: 'AgentCard', serviceEndpoint: 'http://localhost:9001/.well-known/agent-card.json' }
   let setup: ChainSetup | undefined
-  let ita: TestActor, booking: TestActor
+  let ita: TestActor, booking: TestActor, rotating: TestActor
 
   before(async () => {
     setup = await setupLocalChain({ port: TEST_PORTS.identity })
-    ;({ ita, booking } = await createActors(['ita', 'booking'], data.dir, setup.network))
+    ;({ ita, booking, rotating } = await createActors(['ita', 'booking', 'rotating'], data.dir, setup.network))
     await fundAddress(setup.deployer, ethereumAddressOf(ita.id))
+    await fundAddress(setup.deployer, ethereumAddressOf(rotating.id))
   })
 
   after(async () => {
-    await closeActors({ ita, booking })
+    await closeActors({ ita, booking, rotating })
     await setup?.stop()
     data.cleanup()
   })
@@ -91,5 +145,27 @@ describe('did:ethr on a local chain', { timeout: 120_000 }, () => {
     const elsewhere = ita.id.did.replace(':development:', ':mainnet:')
     await assert.rejects(resolveDidDocument(booking.actor, elsewhere), /unknownNetwork/)
     assert.equal((await verifyServiceEndpoint(booking.actor, elsewhere, agentCard)).reason, REASON.resolution)
+  })
+
+  it('resolves a DID as it was at an earlier block, e.g. before a key rotation', async () => {
+    const signedBefore = await signJws(rotating.actor, rotating.id, 'confirmed at €390')
+    const blockBefore = await booking.actor.provider.getBlockNumber()
+    await changeOwner(rotating.actor, rotating.id, Wallet.createRandom().address)
+
+    const keyId = `${rotating.id.did}#controllerKey`
+    const now = await resolveDidDocument(booking.actor, rotating.id.did)
+    const then = await resolveDidDocumentAt(booking.actor, rotating.id.did, blockBefore)
+    assert.equal(then.id, rotating.id.did)
+    assert.equal(now.verificationMethod?.some((vm) => vm.id === keyId), false)
+    assert.equal(then.verificationMethod?.some((vm) => vm.id === keyId), true)
+
+    // A signature made before the rotation verifies against the document of that time, not the current one.
+    assert.equal((await verifyJws(booking.actor, signedBefore, { document: then })).ok, true)
+    assert.equal((await verifyJws(booking.actor, signedBefore, { document: now })).reason, REASON.keyNotInDocument)
+  })
+
+  it('refuses invalid blocks and DID URLs for historical resolution', async () => {
+    await assert.rejects(resolveDidDocumentAt(booking.actor, ita.id.did, -1), /invalid block number/)
+    await assert.rejects(resolveDidDocumentAt(booking.actor, `${ita.id.did}#controllerKey`, 1), /without query or fragment/)
   })
 })

@@ -5,6 +5,7 @@ import {
   type ChainSetup,
   createChallenge,
   createStatusChecker,
+  DEFAULT_NONCE_TTL_MS,
   ethereumAddressOf,
   fundAddress,
   issueSkillCredential,
@@ -42,12 +43,26 @@ describe('NonceStore', () => {
     const nonces = new NonceStore()
     assert.notEqual(nonces.issue('did:a'), nonces.issue('did:a'))
   })
+
+  it('lets a nonce live one minute by default', () => {
+    assert.equal(DEFAULT_NONCE_TTL_MS, 60_000)
+    let now = 0
+    const nonces = new NonceStore({ now: () => now })
+    const fresh = nonces.issue('did:a')
+    const stale = nonces.issue('did:a')
+    now = DEFAULT_NONCE_TTL_MS - 1
+    assert.equal(nonces.consume(fresh, 'did:a'), 'ok')
+    now = DEFAULT_NONCE_TTL_MS
+    assert.equal(nonces.consume(stale, 'did:a'), 'expired')
+  })
 })
 
 describe('parseSsiMessage', () => {
-  it('reads the three messages and nothing else', () => {
+  it('reads the four messages and nothing else', () => {
     assert.deepEqual(parseSsiMessage({ type: 'challenge', did: 'did:a', nonce: 'n', extra: 1 }), { type: 'challenge', did: 'did:a', nonce: 'n' })
     assert.equal(parseSsiMessage({ type: 'task-request', request: 'a.b.c' })?.type, 'task-request')
+    assert.deepEqual(parseSsiMessage({ type: 'task-response', did: 'did:s', nonce: 'm2' }), { type: 'task-response', did: 'did:s', nonce: 'm2' })
+    assert.equal(parseSsiMessage({ type: 'task-response', did: 'did:s' }), undefined)
     assert.equal(parseSsiMessage({ type: 'challenge-response', did: 'did:a', presentation: 'jwt' }), undefined)
     assert.equal(parseSsiMessage({ type: 'challenge', did: 42, nonce: 'n' }), undefined)
     assert.equal(parseSsiMessage({ type: 'other' }), undefined)
@@ -147,6 +162,30 @@ describe('challenge and signed task requests', { timeout: 120_000 }, () => {
       did: ita.id.did,
     })
     assert.equal(untrusted.reason, REASON.issuer)
+  })
+
+  it("rejects an answer that arrives after the client's nonce expired", async () => {
+    const { challenge, response } = await challengeServer(ita, [itaCredential])
+    const issuedAt = 1_000_000
+    const late = await verifyChallengeResponse(booking.actor, response, {
+      ...policy,
+      challenge,
+      did: ita.id.did,
+      issuedAt,
+      maxAgeMs: 5_000,
+      now: () => issuedAt + 5_001,
+    })
+    assert.equal(late.reason, REASON.nonceExpired)
+    assert.equal(late.serverNonce, undefined)
+    const inTime = await verifyChallengeResponse(booking.actor, response, {
+      ...policy,
+      challenge,
+      did: ita.id.did,
+      issuedAt,
+      maxAgeMs: 5_000,
+      now: () => issuedAt + 4_000,
+    })
+    assert.equal(inTime.ok, true, inTime.reason)
   })
 
   it('rejects an answer that is not a challenge response', async () => {

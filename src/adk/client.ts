@@ -2,29 +2,30 @@
  * Calling A2A agents with the SSI trust extension, from an ADK agent.
  *
  * {@link SsiClient.verifyAgent} starts from a DID, typically found in a
- * discovery index:
+ * discovery index, which keeps nothing else:
  *
  * 1. it resolves the DID on-chain, fetches the Agent Card listed in its DID
  *    document and verifies it: signature with the DID's current key, two-way
- *    binding, requested skill (cards.ts);
+ *    binding, extension params, requested skill (cards.ts);
  * 2. it sends a challenge over A2A (`message/send`, extension activated with
  *    the `X-A2A-Extensions` header) and verifies the presentation in the
  *    answer: nonce, credentials, status bits, skill, trusted issuers
  *    (challenge.ts). The answer also carries the server's nonce.
  *
- * {@link SsiClient.remoteAgent} then returns an ADK `RemoteA2AAgent` for the
- * verified agent. Its request activates the extension and carries a task
- * request signed over the server's nonce, added by a `beforeRequestCallback`
- * once ADK has built the A2A message.
+ * {@link SsiClient.send} then sends a task request signed over the server's
+ * latest nonce, and keeps the new nonce that comes with the answer, so the
+ * next request needs no new challenge. {@link SsiClient.remoteAgent} returns
+ * an ADK `RemoteA2AAgent` that sends one signed request instead.
  *
- * With `trust: false` nothing is verified: the card is fetched from the URL
- * the caller already has (from the index), and the request is plain A2A.
+ * With `trust: false` nothing is verified: the client still resolves the DID
+ * to find the card, but does not check it, and the requests are plain A2A.
  */
-import type { AgentCard, Message, MessageSendParams } from '@a2a-js/sdk'
+import type { AgentCard, Message, MessageSendParams, Task } from '@a2a-js/sdk'
 import {
   type AfterArgs,
   type BeforeArgs,
   type CallInterceptor,
+  type Client,
   ClientFactory,
   ClientFactoryOptions,
   ServiceParameters,
@@ -35,9 +36,10 @@ import type { IIdentifier } from '@veramo/core-types'
 import { randomUUID } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import type { Actor } from '../actor.js'
-import { fetchAgentCard, resolveAndVerifyAgentCard, SSI_EXTENSION_URI } from '../cards.js'
-import { createChallenge, signTaskRequest, verifyChallengeResponse } from '../challenge.js'
+import { agentCardServices, EXTENSION_URI, fetchAgentCard, resolveAndVerifyAgentCard } from '../cards.js'
+import { createChallenge, DEFAULT_NONCE_TTL_MS, parseSsiMessage, signTaskRequest, verifyChallengeResponse } from '../challenge.js'
 import type { CheckResult } from '../events.js'
+import { resolveDidDocument } from '../identity.js'
 import { REASON, type StatusChecker } from '../verification.js'
 
 /** Adds the SSI extension to the `X-A2A-Extensions` header of every call. */
@@ -45,7 +47,7 @@ class SsiExtensionInterceptor implements CallInterceptor {
   async before(args: BeforeArgs): Promise<void> {
     args.options = {
       ...args.options,
-      serviceParameters: ServiceParameters.createFrom(args.options?.serviceParameters, withA2AExtensions(SSI_EXTENSION_URI)),
+      serviceParameters: ServiceParameters.createFrom(args.options?.serviceParameters, withA2AExtensions(EXTENSION_URI)),
     }
   }
 
@@ -61,11 +63,14 @@ export function ssiClientFactory(): ClientFactory {
   )
 }
 
-/** A candidate agent, e.g. an entry of a discovery index. */
+/** A candidate agent: a DID from a discovery index, and optionally a display name. */
 export interface AgentCandidate {
   did: string
   name?: string
-  /** Where its card is, according to the index; only used with `trust: false`. */
+  /**
+   * Where its card is; only used with `trust: false`. By default the card is
+   * found through the `AgentCard` service of the DID document.
+   */
   cardUrl?: string
 }
 
@@ -105,6 +110,8 @@ export interface SsiClientOptions {
   identifier: IIdentifier
   /** Verify agents and sign requests (default `true`). */
   trust?: boolean
+  /** How long the client's challenge nonce stays valid (default one minute). */
+  nonceTtlMs?: number
   /** Reads status bits; required for credentials with a status entry. */
   statusChecker?: StatusChecker
   /** Receives every check, e.g. to write it to an event log. */
@@ -119,15 +126,54 @@ export function adkAgentName(name: string): string {
   return /^[a-z_]/.test(id) ? id : `agent_${id}`
 }
 
-function messageOf(text: string, metadata?: Record<string, unknown>): MessageSendParams {
+function messageOf(text: string, options: { metadata?: Record<string, unknown>; contextId?: string } = {}): MessageSendParams {
   return {
-    message: { kind: 'message', role: 'user', messageId: randomUUID(), parts: [{ kind: 'text', text }] },
-    ...(metadata ? { metadata } : {}),
+    message: {
+      kind: 'message',
+      role: 'user',
+      messageId: randomUUID(),
+      parts: [{ kind: 'text', text }],
+      ...(options.contextId ? { contextId: options.contextId } : {}),
+    },
+    ...(options.metadata ? { metadata: options.metadata } : {}),
   }
+}
+
+/** The text parts of an A2A answer: a message's parts, or a task's artifacts (its status message if it has none). */
+export function replyTexts(reply: Message | Task | undefined): string[] {
+  if (!reply) return []
+  const texts = (parts: ReadonlyArray<{ kind: string; text?: string }> | undefined) =>
+    (parts ?? []).flatMap((part) => (part.kind === 'text' && typeof part.text === 'string' ? [part.text] : []))
+  if (reply.kind === 'message') return texts(reply.parts)
+  const fromArtifacts = (reply.artifacts ?? []).flatMap((artifact) => texts(artifact.parts))
+  return fromArtifacts.length > 0 ? fromArtifacts : texts(reply.status?.message?.parts)
+}
+
+/** What a task request sends. */
+export interface SendInput {
+  /** The text of the message, e.g. a JSON request. */
+  text: string
+  /** The A2A context the message belongs to, e.g. the task it is part of. */
+  contextId?: string
+}
+
+/** The answer to a task request. */
+export interface SendResult {
+  reply?: Message | Task
+  /** The text parts of the answer, joined. */
+  text: string
+  /** The text parts one by one, e.g. to parse each as JSON. */
+  parts: string[]
+  /** Why the request failed, e.g. the server refused it. */
+  error?: string
+  /** `true` when the answer brought a new nonce of the server for the next request. */
+  nextNonce: boolean
+  durationMs: number
 }
 
 export class SsiClient {
   readonly trust: boolean
+  private readonly a2aClients = new Map<string, Promise<Client>>()
 
   constructor(private readonly options: SsiClientOptions) {
     this.trust = options.trust !== false
@@ -137,12 +183,25 @@ export class SsiClient {
     return this.options.identifier.did
   }
 
+  /** One A2A client per agent card, with the extension activated when the trust layer is on. */
+  private a2aClient(card: AgentCard): Promise<Client> {
+    const key = `${card.url} ${this.trust}`
+    let client = this.a2aClients.get(key)
+    if (!client) {
+      client = (this.trust ? ssiClientFactory() : new ClientFactory()).createFromAgentCard(card)
+      client.catch(() => this.a2aClients.delete(key))
+      this.a2aClients.set(key, client)
+    }
+    return client
+  }
+
   /**
-   * Verifies the agent behind `candidate.did` for `policy`: its Agent Card,
-   * then the presentation it sends in answer to a challenge. The agent is
-   * accepted only if both checks pass.
+   * Verifies the agent behind a DID for `policy`: its Agent Card, then the
+   * presentation it sends in answer to a challenge. The agent is accepted
+   * only if both checks pass.
    */
-  async verifyAgent(candidate: AgentCandidate, policy: AgentPolicy): Promise<VerifiedAgent> {
+  async verifyAgent(candidate: string | AgentCandidate, policy: AgentPolicy): Promise<VerifiedAgent> {
+    if (typeof candidate === 'string') candidate = { did: candidate }
     const start = performance.now()
     const elapsed = () => Math.round((performance.now() - start) * 100) / 100
     const checks: ClientCheck[] = []
@@ -154,15 +213,17 @@ export class SsiClient {
     }
 
     if (!this.trust) {
-      if (!candidate.cardUrl) throw new Error(`no card URL for ${candidate.did}`)
-      const card = (await fetchAgentCard(candidate.cardUrl)) as AgentCard
+      // Nothing is checked, but the card is still found through the DID: the index keeps only DIDs.
+      const cardUrl = candidate.cardUrl ?? agentCardServices(await resolveDidDocument(this.options.actor, candidate.did))[0]
+      if (!cardUrl) throw new Error(`no AgentCard service in the DID document of ${candidate.did}`)
+      const card = (await fetchAgentCard(cardUrl)) as AgentCard
       return {
         did: candidate.did,
         name: candidate.name ?? card.name,
         accepted: true,
         reason: 'not verified (trust layer disabled)',
         card,
-        cardUrl: candidate.cardUrl,
+        cardUrl,
         checks,
         durationMs: elapsed(),
       }
@@ -179,12 +240,13 @@ export class SsiClient {
 
     // 2. Challenge and presentation.
     const challenge = createChallenge(this.did)
+    const issuedAt = Date.now()
     let response: unknown
     const challengeStart = performance.now()
     try {
-      const client = await ssiClientFactory().createFromAgentCard(card)
-      const reply = await client.sendMessage(messageOf('SSI challenge', { [SSI_EXTENSION_URI]: challenge }))
-      response = reply.kind === 'message' ? (reply as Message).metadata?.[SSI_EXTENSION_URI] : undefined
+      const client = await this.a2aClient(card)
+      const reply = await client.sendMessage(messageOf('SSI challenge', { metadata: { [EXTENSION_URI]: challenge } }))
+      response = reply.kind === 'message' ? (reply as Message).metadata?.[EXTENSION_URI] : undefined
     } catch (e) {
       const result: CheckResult = {
         ok: false,
@@ -198,6 +260,8 @@ export class SsiClient {
     const verification = await verifyChallengeResponse(this.options.actor, response, {
       challenge,
       did: candidate.did,
+      issuedAt,
+      maxAgeMs: this.options.nonceTtlMs ?? DEFAULT_NONCE_TTL_MS,
       skill: policy.skill,
       trustedIssuers: policy.trustedIssuers,
       ...(this.options.statusChecker ? { statusChecker: this.options.statusChecker } : {}),
@@ -217,9 +281,49 @@ export class SsiClient {
   }
 
   /**
+   * Sends a task request to a verified agent with `message/send`. With the
+   * trust layer, the request is signed over the agent's latest nonce, which
+   * is used up; the answer brings the next one, kept in `agent.serverNonce`.
+   * A refused request (an error from the server) brings none: verify the agent
+   * again before the next request.
+   */
+  async send(agent: VerifiedAgent, input: SendInput): Promise<SendResult> {
+    if (!agent.card) throw new Error(`no Agent Card for ${agent.name}`)
+    if (!agent.accepted) throw new Error(`${agent.name} was not accepted: ${agent.reason}`)
+    const start = performance.now()
+    const elapsed = () => Math.round((performance.now() - start) * 100) / 100
+    const params = messageOf(input.text, input.contextId ? { contextId: input.contextId } : {})
+    if (this.trust) {
+      const nonce = agent.serverNonce
+      if (!nonce) throw new Error(`no nonce from ${agent.name}: verify it again before sending another request`)
+      delete agent.serverNonce
+      const signed = await signTaskRequest(this.options.actor, this.options.identifier, {
+        audience: agent.did,
+        nonce,
+        messageId: params.message.messageId,
+        content: params.message.parts,
+      })
+      params.metadata = { [EXTENSION_URI]: signed }
+    }
+    let reply: Message | Task
+    try {
+      reply = await (await this.a2aClient(agent.card)).sendMessage(params)
+    } catch (e) {
+      return { text: '', parts: [], error: (e as Error).message, nextNonce: false, durationMs: elapsed() }
+    }
+    const response = parseSsiMessage(reply.metadata?.[EXTENSION_URI])
+    const nextNonce = this.trust && response?.type === 'task-response' && response.did === agent.did
+    if (nextNonce) agent.serverNonce = response.nonce
+    const parts = replyTexts(reply)
+    this.options.log?.(`${agent.name}: answered in ${elapsed().toFixed(0)} ms${nextNonce ? ', with a new nonce' : ''}`)
+    return { reply, text: parts.join(''), parts, nextNonce, durationMs: elapsed() }
+  }
+
+  /**
    * An ADK `RemoteA2AAgent` that sends one request to `agent`, signed over the
-   * nonce it got during verification. The nonce is single use: verify the
-   * agent again before sending another request.
+   * nonce it got during verification. The nonce is single use, and this path
+   * does not read the next one: verify the agent again before sending another
+   * request, or use {@link send}.
    */
   remoteAgent(agent: VerifiedAgent, options: { name?: string } = {}): RemoteA2AAgent {
     if (!agent.card) throw new Error(`no Agent Card for ${agent.name}`)
@@ -250,7 +354,7 @@ export class SsiClient {
       messageId: params.message.messageId,
       content: params.message.parts,
     })
-    params.metadata = { ...params.metadata, [SSI_EXTENSION_URI]: signed }
+    params.metadata = { ...params.metadata, [EXTENSION_URI]: signed }
     this.options.log?.(`${agent.name}: task request signed over its nonce`)
   }
 }

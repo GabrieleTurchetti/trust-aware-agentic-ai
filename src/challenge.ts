@@ -13,8 +13,13 @@
  * from the client's DID. The server accepts m once, from the DID it was
  * issued to, so a replayed request is rejected.
  *
- * The three messages are plain JSON, carried by the transport (in A2A, in the
- * metadata of the messages, under the SSI extension URI).
+ * Every answer to a task request carries a new nonce of the server
+ * (`task-response`), so the client can send its next request in the same
+ * session without a new challenge. Nonces are random, single use, bound to
+ * the DID they were issued to, and expire after a minute by default.
+ *
+ * The messages are plain JSON, carried by the transport (in A2A, in the
+ * metadata of the messages, under the extension URI).
  */
 import type { IIdentifier, W3CVerifiableCredential } from '@veramo/core-types'
 import { performance } from 'node:perf_hooks'
@@ -47,7 +52,16 @@ export interface SignedTaskRequest {
   request: string
 }
 
-export type SsiMessage = ChallengeRequest | ChallengeResponse | SignedTaskRequest
+/** What the server adds to its answer to a task request. */
+export interface TaskResponse {
+  type: 'task-response'
+  /** DID of the server. */
+  did: string
+  /** A new nonce of the server, issued to the client, for its next request. */
+  nonce: string
+}
+
+export type SsiMessage = ChallengeRequest | ChallengeResponse | SignedTaskRequest | TaskResponse
 
 /** The claims of a signed task request. */
 export interface TaskRequestClaims {
@@ -80,6 +94,8 @@ export function parseSsiMessage(value: unknown): SsiMessage | undefined {
         : undefined
     case 'task-request':
       return isString(m.request) ? { type: 'task-request', request: m.request } : undefined
+    case 'task-response':
+      return isString(m.did) && isString(m.nonce) ? { type: 'task-response', did: m.did, nonce: m.nonce } : undefined
     default:
       return undefined
   }
@@ -87,8 +103,11 @@ export function parseSsiMessage(value: unknown): SsiMessage | undefined {
 
 export type NonceCheck = 'ok' | 'unknown' | 'used' | 'expired' | 'peer'
 
+/** Default validity of a nonce: one minute. */
+export const DEFAULT_NONCE_TTL_MS = 60_000
+
 export interface NonceStoreOptions {
-  /** Validity of an issued nonce (default 5 minutes). */
+  /** Validity of an issued nonce (default {@link DEFAULT_NONCE_TTL_MS}). */
   ttlMs?: number
   /** Clock, for tests. */
   now?: () => number
@@ -104,7 +123,7 @@ export class NonceStore {
   private readonly now: () => number
 
   constructor(options: NonceStoreOptions = {}) {
-    this.ttlMs = options.ttlMs ?? 5 * 60_000
+    this.ttlMs = options.ttlMs ?? DEFAULT_NONCE_TTL_MS
     this.now = options.now ?? Date.now
   }
 
@@ -170,6 +189,12 @@ export interface VerifyChallengeResponseOptions extends Omit<VerifyPresentationO
   challenge: ChallengeRequest
   /** DID of the agent being verified: the presentation must be its own. */
   did: string
+  /** When the client sent the challenge (ms since the epoch): an older answer than `maxAgeMs` is refused. */
+  issuedAt?: number
+  /** How long the client's nonce stays valid (default {@link DEFAULT_NONCE_TTL_MS}). */
+  maxAgeMs?: number
+  /** Clock, for tests. */
+  now?: () => number
 }
 
 export interface ChallengeVerification extends CheckResult {
@@ -180,8 +205,10 @@ export interface ChallengeVerification extends CheckResult {
 /**
  * Verifies the server's answer to `challenge`: the presentation is checked
  * with {@link verifyPresentation} (signature, nonce, audience, credentials,
- * status bits, skill, trusted issuers), and its holder must be `did`.
- * Additional reasons: `invalid challenge response`, `holder mismatch`.
+ * status bits, skill, trusted issuers), and its holder must be `did`. When
+ * the time of the challenge is given, a late answer is refused: the client's
+ * nonce is short-lived too.
+ * Additional reasons: `invalid challenge response`, `holder mismatch`, `expired nonce`.
  */
 export async function verifyChallengeResponse(
   verifier: Actor,
@@ -197,7 +224,13 @@ export async function verifyChallengeResponse(
   if (message.did !== options.did) {
     return { ok: false, reason: REASON.holder, durationMs: elapsed(), details: { did: options.did, claimed: message.did } }
   }
-  const { challenge, did, ...policy } = options
+  const { challenge, did, issuedAt, maxAgeMs, now, ...policy } = options
+  if (issuedAt !== undefined) {
+    const age = (now ?? Date.now)() - issuedAt
+    if (age > (maxAgeMs ?? DEFAULT_NONCE_TTL_MS)) {
+      return { ok: false, reason: REASON.nonceExpired, durationMs: elapsed(), details: { did, ageMs: age } }
+    }
+  }
   const result = await verifyPresentation(verifier, message.presentation, { ...policy, challenge: challenge.nonce })
   if (!result.ok) return { ...result, durationMs: elapsed() }
   if (result.details?.holder !== did) {

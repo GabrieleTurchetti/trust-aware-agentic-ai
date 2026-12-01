@@ -15,12 +15,22 @@
 import type { DIDDocument, IIdentifier } from '@veramo/core-types'
 import { performance } from 'node:perf_hooks'
 import type { Actor } from './actor.js'
+import { type ActionSchemas, validateActionSchemas } from './constraints.js'
 import type { CheckResult } from './events.js'
 import { resolveDidDocument } from './identity.js'
 import { canonicalJson, fromBase64url, signJws, verifyJws } from './jws.js'
 import { REASON } from './verification.js'
 
-export const SSI_EXTENSION_URI = 'https://example.org/a2a/ext/ssi-trust/v1'
+/**
+ * URI of the SSI trust extension, versioned: a new major version gets a new
+ * URI ending in `/v2`. It identifies the extension in Agent Cards
+ * (`capabilities.extensions[].uri`), in the extension activation header and
+ * as the metadata key of its messages. It should point to the published
+ * specification, `spec/ssi-trust/v1/SPEC.md`: set the final URL here.
+ */
+export const EXTENSION_URI = 'https://example.org/a2a/ext/ssi-trust/v1'
+/** @deprecated The former name of {@link EXTENSION_URI}. */
+export const SSI_EXTENSION_URI = EXTENSION_URI
 /** Type of the DID document service that points to the Agent Card. */
 export const AGENT_CARD_SERVICE_TYPE = 'AgentCard'
 /** Where A2A agents serve their card, relative to their base URL. */
@@ -53,12 +63,27 @@ export interface AgentCardLike {
   [key: string]: unknown
 }
 
+/** What an agent requires from the agents that call it. */
+export interface CallerRequirements {
+  /** Every request is a JWS signed by the caller's DID over a nonce of the agent. */
+  signedRequests: boolean
+  /** Actions the agent executes only under a delegation chain rooted at a principal. */
+  delegatedActions: string[]
+  /** Accepted formats of the delegation credentials. */
+  delegationFormats: string[]
+  /** Longest accepted delegation chain, root included. */
+  maxDelegationDepth: number
+}
+
 /** The params of the SSI extension in an Agent Card. */
 export interface SsiExtensionParams {
   did: string
   credentialFormats: string[]
   /** Skills for which the agent presents credentials. */
   attestedSkills: string[]
+  callerRequirements?: CallerRequirements
+  /** The schema of each action the agent executes: the constraints a delegation may set, and how they narrow. */
+  actions?: ActionSchemas
 }
 
 export const SSI_EXTENSION_DESCRIPTION = 'DID binding, VP exchange and delegation chains'
@@ -70,7 +95,7 @@ export function agentCardUrl(baseUrl: string): string {
 /** The extension entry to put in `capabilities.extensions`. */
 export function ssiExtension(params: SsiExtensionParams, options: { required?: boolean } = {}): AgentExtensionLike {
   return {
-    uri: SSI_EXTENSION_URI,
+    uri: EXTENSION_URI,
     description: SSI_EXTENSION_DESCRIPTION,
     required: options.required ?? true,
     params: { ...params },
@@ -83,7 +108,7 @@ export function ssiExtension(params: SsiExtensionParams, options: { required?: b
  */
 export function withSsiExtension<T extends object>(card: T, params: SsiExtensionParams, options: { required?: boolean } = {}): T {
   const capabilities = (card as AgentCardLike).capabilities
-  const extensions = (capabilities?.extensions ?? []).filter((e) => e.uri !== SSI_EXTENSION_URI)
+  const extensions = (capabilities?.extensions ?? []).filter((e) => e.uri !== EXTENSION_URI)
   return {
     ...card,
     capabilities: { ...capabilities, extensions: [...extensions, ssiExtension(params, options)] },
@@ -93,20 +118,80 @@ export function withSsiExtension<T extends object>(card: T, params: SsiExtension
 const isStringArray = (value: unknown): value is string[] =>
   Array.isArray(value) && value.every((v) => typeof v === 'string')
 
-/** The SSI extension declared by an (untrusted) card, if it is well formed. */
+const isObject = (value: unknown): value is Record<string, unknown> =>
+  typeof value === 'object' && value !== null && !Array.isArray(value)
+
+const CALLER_REQUIREMENT_KEYS = ['signedRequests', 'delegatedActions', 'delegationFormats', 'maxDelegationDepth']
+const EXTENSION_PARAM_KEYS = ['did', 'credentialFormats', 'attestedSkills', 'callerRequirements', 'actions']
+
+/**
+ * What is wrong with (untrusted) extension params; empty when they are well
+ * formed. `callerRequirements` and `actions` are optional, but when present
+ * they must follow the extension's schema exactly, and every delegated action
+ * must have a schema.
+ */
+export function extensionParamErrors(params: unknown): string[] {
+  if (!isObject(params)) return ['params must be an object']
+  const errors = Object.keys(params)
+    .filter((key) => !EXTENSION_PARAM_KEYS.includes(key))
+    .map((key) => `unknown param "${key}"`)
+  if (typeof params.did !== 'string' || !params.did.startsWith('did:')) errors.push('did must be a DID')
+  if (!isStringArray(params.credentialFormats)) errors.push('credentialFormats must be an array of strings')
+  if (!isStringArray(params.attestedSkills)) errors.push('attestedSkills must be an array of strings')
+  let actions: ActionSchemas | undefined
+  if (params.actions !== undefined) {
+    const validation = validateActionSchemas(params.actions)
+    if (validation.ok) actions = validation.schemas
+    else errors.push(...validation.errors.map((e) => `actions: ${e}`))
+  }
+  const requirements = params.callerRequirements
+  if (requirements !== undefined) {
+    if (!isObject(requirements)) {
+      errors.push('callerRequirements must be an object')
+    } else {
+      for (const key of Object.keys(requirements)) {
+        if (!CALLER_REQUIREMENT_KEYS.includes(key)) errors.push(`callerRequirements: unknown key "${key}"`)
+      }
+      if (typeof requirements.signedRequests !== 'boolean') errors.push('callerRequirements.signedRequests must be a boolean')
+      if (!isStringArray(requirements.delegationFormats)) errors.push('callerRequirements.delegationFormats must be an array of strings')
+      const depth = requirements.maxDelegationDepth
+      if (typeof depth !== 'number' || !Number.isInteger(depth) || depth < 1) {
+        errors.push('callerRequirements.maxDelegationDepth must be a positive integer')
+      }
+      if (!isStringArray(requirements.delegatedActions)) {
+        errors.push('callerRequirements.delegatedActions must be an array of strings')
+      } else {
+        for (const action of requirements.delegatedActions) {
+          if (!actions || !(action in actions)) errors.push(`callerRequirements: delegated action "${action}" has no schema in actions`)
+        }
+      }
+    }
+  }
+  return errors
+}
+
+/**
+ * The SSI extension declared by an (untrusted) card, if it names a DID.
+ * Missing skill and format lists read as empty; `callerRequirements` and
+ * `actions` are returned only if the params are well formed (see
+ * {@link extensionParamErrors}, which `verifyAgentCard` applies).
+ */
 export function ssiExtensionOf(card: unknown): (AgentExtensionLike & { params: SsiExtensionParams }) | undefined {
   if (typeof card !== 'object' || card === null) return undefined
   const extensions = (card as AgentCardLike).capabilities?.extensions
   if (!Array.isArray(extensions)) return undefined
-  const extension = extensions.find((e) => typeof e === 'object' && e !== null && e.uri === SSI_EXTENSION_URI)
+  const extension = extensions.find((e) => typeof e === 'object' && e !== null && e.uri === EXTENSION_URI)
   const params = extension?.params as Partial<SsiExtensionParams> | undefined
   if (!extension || typeof params?.did !== 'string') return undefined
+  const wellFormed = extensionParamErrors(params).length === 0
   return {
     ...extension,
     params: {
       did: params.did,
       credentialFormats: isStringArray(params.credentialFormats) ? params.credentialFormats : [],
       attestedSkills: isStringArray(params.attestedSkills) ? params.attestedSkills : [],
+      ...(wellFormed && params.callerRequirements ? { callerRequirements: params.callerRequirements } : {}),
+      ...(wellFormed && params.actions ? { actions: params.actions } : {}),
     },
   }
 }
@@ -180,13 +265,15 @@ export interface VerifyAgentCardOptions {
  * 1. the card declares the SSI extension and names `did` in its params;
  * 2. one of its signatures verifies with a key that `did` currently lists in
  *    its DID document (`assertionMethod`), over the JCS-canonicalized card;
- * 3. the DID document lists `cardUrl` as an `AgentCard` service;
- * 4. when `skill` is given, the card lists it among its skills and its
+ * 3. the extension params are well formed, including the caller
+ *    requirements and the action schemas ({@link extensionParamErrors});
+ * 4. the DID document lists `cardUrl` as an `AgentCard` service;
+ * 5. when `skill` is given, the card lists it among its skills and its
  *    attested skills.
  *
  * Reasons: `Agent Card verified`, `Agent Card not bound to DID`, `DID resolution
  * failed`, `unsigned Agent Card`, `invalid Agent Card signature`, `Agent Card
- * key not in DID document`, `skill not in Agent Card`.
+ * key not in DID document`, `invalid extension params`, `skill not in Agent Card`.
  */
 export async function verifyAgentCard(verifier: Actor, card: unknown, options: VerifyAgentCardOptions): Promise<CheckResult> {
   const start = performance.now()
@@ -236,6 +323,10 @@ export async function verifyAgentCard(verifier: Actor, card: unknown, options: V
     const reason = failures.some((f) => f.reason === REASON.keyNotInDocument) ? REASON.cardKey : REASON.cardSignature
     return fail(reason, { signatures: failures })
   }
+
+  const rawParams = (card as AgentCardLike).capabilities?.extensions?.find((e) => e?.uri === EXTENSION_URI)?.params
+  const paramErrors = extensionParamErrors(rawParams)
+  if (paramErrors.length > 0) return fail(REASON.cardParams, { kid, errors: paramErrors })
 
   const services = agentCardServices(document)
   if (!services.includes(cardUrl)) return fail(REASON.cardBinding, { kid, services })

@@ -4,6 +4,7 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
+import type { AgentId } from '../world/cast.js'
 
 /**
  * Chain ports of the test files: 8571 and up, apart from the demo's 8570, so
@@ -12,6 +13,26 @@ import path from 'node:path'
 export const TEST_CHAIN_PORTS = {
   setup: 8571,
 } as const
+
+/**
+ * Agent ports of the test files: 9411 and up, ten per file, apart from the
+ * demo's 9401 to 9407.
+ */
+export const TEST_AGENT_PORTS = {
+  setup: agentPorts(9411),
+} as const
+
+function agentPorts(first: number): Record<AgentId, number> {
+  return {
+    flight: first,
+    hotel: first + 1,
+    currency: first + 2,
+    tours: first + 3,
+    'flight-b': first + 4,
+    'hotel-b': first + 5,
+    'hotel-c': first + 6,
+  }
+}
 
 export function tempDir(prefix: string): { dir: string; cleanup(): void } {
   const dir = mkdtempSync(path.join(tmpdir(), `trip-planner-${prefix}-`))

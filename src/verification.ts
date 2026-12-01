@@ -59,6 +59,7 @@ export const REASON = {
   cardKey: 'Agent Card key not in DID document',
   cardBinding: 'Agent Card not bound to DID',
   cardSkill: 'skill not in Agent Card',
+  cardParams: 'invalid extension params',
   // Challenge and signed task requests (challenge.ts)
   challengeResponse: 'invalid challenge response',
   holder: 'holder mismatch',

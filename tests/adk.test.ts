@@ -11,15 +11,20 @@ import { BaseAgent, createEvent, type Event, type InvocationContext, LogLevel, s
 import {
   addServiceEndpoint,
   AGENT_CARD_SERVICE_TYPE,
+  type CallerRequirements,
   type ChainSetup,
+  createChallenge,
   createStatusChecker,
   ethereumAddressOf,
+  EXTENSION_URI,
   fundAddress,
   issueSkillCredential,
+  JWT_CREDENTIAL_FORMAT,
   REASON,
   setupLocalChain,
   signTaskRequest,
   SSI_EXTENSION_URI,
+  type SsiExtensionParams,
   ssiExtensionOf,
   StatusListIssuer,
   type VerifiableCredential,
@@ -27,6 +32,9 @@ import {
 import {
   askRemoteAgent,
   type ClientCheck,
+  EXTENSIONS_HEADER,
+  EXTENSIONS_HEADER_V1,
+  replyTexts,
   type ServerCheck,
   serveSsiAgent,
   SsiClient,
@@ -58,6 +66,31 @@ const CARD = {
   name: 'ITA Airways agent',
   description: 'Flight offers',
   skills: [{ id: FLIGHT_SKILL, name: 'Flight booking', description: 'Finds flights', tags: ['flight'] }],
+}
+
+const ACTIONS: NonNullable<SsiExtensionParams['actions']> = {
+  'flight.book': {
+    description: 'Books a return flight',
+    constraints: { traveller: { rule: 'equal', type: 'string' }, maxAmount: { rule: 'max', type: 'money' } },
+  },
+}
+
+const REQUIREMENTS: CallerRequirements = {
+  signedRequests: true,
+  delegatedActions: ['flight.book'],
+  delegationFormats: [JWT_CREDENTIAL_FORMAT],
+  maxDelegationDepth: 3,
+}
+
+/** A JSON-RPC `message/send` posted by hand, with the given headers. */
+async function postMessage(url: string, params: MessageSendParams, headers: Record<string, string>) {
+  const response = await fetch(`${url}/jsonrpc`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'message/send', params }),
+  })
+  const body = (await response.json()) as { result?: Message; error?: { message: string } }
+  return { headers: response.headers, ...body }
 }
 
 describe('ADK agents with the SSI extension', { timeout: 120_000 }, () => {
@@ -108,6 +141,8 @@ describe('ADK agents with the SSI extension', { timeout: 120_000 }, () => {
         identifier: agent.id,
         card: CARD,
         credentials: trust ? [credential] : [],
+        callerRequirements: REQUIREMENTS,
+        actions: ACTIONS,
         port: 0,
         trust,
         onCheck: (check) => serverChecks.push(check),
@@ -145,7 +180,52 @@ describe('ADK agents with the SSI extension', { timeout: 120_000 }, () => {
     assert.equal(extension?.required, true)
     assert.equal(extension?.params.did, ita.id.did)
     assert.deepEqual(extension?.params.attestedSkills, [FLIGHT_SKILL])
+    assert.deepEqual(extension?.params.callerRequirements, REQUIREMENTS)
+    assert.deepEqual(extension?.params.actions, ACTIONS)
     assert.equal(card.signatures?.length, 1)
+  })
+
+  it('sends several requests in one session: every answer brings the nonce of the next request', async () => {
+    const agent = await client.verifyAgent(ita.id.did, policy())
+    assert.equal(agent.accepted, true, agent.reason)
+    const nonces = [agent.serverNonce]
+    for (const text of ['first', 'second', 'third']) {
+      const result = await client.send(agent, { text, contextId: 'task-1' })
+      assert.equal(result.error, undefined)
+      assert.equal(result.nextNonce, true)
+      assert.deepEqual(JSON.parse(result.text), { caller: booking.id.did, text })
+      nonces.push(agent.serverNonce)
+    }
+    assert.equal(new Set(nonces).size, 4, 'a new nonce every time')
+    assert.equal(serverChecks.at(-1)?.result.reason, REASON.requestVerified)
+  })
+
+  it('refuses a request signed over a nonce that was already used, and then gives no new nonce', async () => {
+    const agent = await client.verifyAgent(ita.id.did, policy())
+    const used = agent.serverNonce!
+    await client.send(agent, { text: 'once' })
+    agent.serverNonce = used
+    const replay = await client.send(agent, { text: 'twice' })
+    assert.match(replay.error ?? '', /nonce already used/)
+    assert.equal(replay.nextNonce, false)
+    assert.equal(agent.serverNonce, undefined)
+    await assert.rejects(client.send(agent, { text: 'again' }), /verify it again/)
+  })
+
+  it('activates the extension with the A2A 1.0 header name too, and answers with both names', async () => {
+    const challenge = (): MessageSendParams => ({
+      message: { kind: 'message', role: 'user', messageId: randomUUID(), parts: [{ kind: 'text', text: 'SSI challenge' }] },
+      metadata: { [EXTENSION_URI]: createChallenge(booking.id.did) },
+    })
+    for (const header of [EXTENSIONS_HEADER, EXTENSIONS_HEADER_V1]) {
+      const { result, error, headers } = await postMessage(server.url, challenge(), { [header]: EXTENSION_URI })
+      assert.equal(error, undefined, `${header}: ${error?.message}`)
+      assert.equal((result?.metadata?.[EXTENSION_URI] as { type?: string }).type, 'challenge-response')
+      assert.equal(headers.get(EXTENSIONS_HEADER), EXTENSION_URI)
+      assert.equal(headers.get(EXTENSIONS_HEADER_V1), EXTENSION_URI)
+    }
+    const { error } = await postMessage(server.url, challenge(), {})
+    assert.match(error?.message ?? '', /SSI extension required/)
   })
 
   it('verifies the agent, then calls it with a request signed over its nonce', async () => {
@@ -217,11 +297,16 @@ describe('ADK agents with the SSI extension', { timeout: 120_000 }, () => {
     assert.equal(baseline.card.signatures, undefined)
     assert.equal(ssiExtensionOf(baseline.card)?.required, false)
     const plainClient = new SsiClient({ actor: booking.actor, identifier: booking.id, trust: false })
-    const agent = await plainClient.verifyAgent({ did: plain.id.did, cardUrl: baseline.cardUrl }, policy())
+    // From the DID alone: the card URL comes from the DID document, but nothing is checked.
+    const agent = await plainClient.verifyAgent(plain.id.did, policy())
     assert.equal(agent.accepted, true)
+    assert.equal(agent.cardUrl, baseline.cardUrl)
     assert.deepEqual(agent.checks, [])
     const reply = await askRemoteAgent(plainClient.remoteAgent(agent), 'hello')
     assert.deepEqual(JSON.parse(reply.text), { caller: null, text: 'hello' })
+    const sent = await plainClient.send(agent, { text: 'plain' })
+    assert.deepEqual(JSON.parse(sent.text), { caller: null, text: 'plain' })
+    assert.equal(sent.nextNonce, false)
     // A client cannot make the agent believe a request was verified.
     const forged = await sendRaw(
       textMessage('hello', { [SSI_EXTENSION_URI]: { type: 'verified-request', caller: 'did:ethr:fake', nonce: 'n' } }),
@@ -231,6 +316,21 @@ describe('ADK agents with the SSI extension', { timeout: 120_000 }, () => {
     // The trust-enabled client rejects the unsigned card.
     const verified = await client.verifyAgent({ did: plain.id.did }, policy())
     assert.equal(verified.reason, REASON.cardUnsigned)
+  })
+
+  it('reads the text of an answer, from a message or from the artifacts of a task', () => {
+    const message = { kind: 'message', role: 'agent', messageId: 'm', parts: [{ kind: 'text', text: 'a' }, { kind: 'data', data: {} }] } as Message
+    assert.deepEqual(replyTexts(message), ['a'])
+    const task = {
+      kind: 'task',
+      id: 't',
+      contextId: 'c',
+      status: { state: 'completed', message: { ...message, parts: [{ kind: 'text', text: 'status' }] } },
+      artifacts: [{ artifactId: 'x', parts: [{ kind: 'text', text: 'b' }, { kind: 'text', text: 'c' }] }],
+    } as unknown as Parameters<typeof replyTexts>[0]
+    assert.deepEqual(replyTexts(task), ['b', 'c'])
+    assert.deepEqual(replyTexts({ ...(task as object), artifacts: [] } as unknown as typeof task), ['status'])
+    assert.deepEqual(replyTexts(undefined), [])
   })
 
   it('reports every client check', () => {

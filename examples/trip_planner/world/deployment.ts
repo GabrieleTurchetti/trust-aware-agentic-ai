@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { EthrNetwork } from 'trust-aware-agentic-ai'
+import type { ActorId, AgentId } from './cast.js'
 
 /** Root of this example. */
 export const EXAMPLE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
@@ -35,6 +36,12 @@ export interface Deployment {
   deploymentGas: Record<ContractName, string>
   /** Folder of the actors' databases. */
   dataDir: string
+  /** Every actor's did:ethr. */
+  dids: Record<ActorId, string>
+  /** Port of each agent's A2A server. */
+  agentPorts: Record<AgentId, number>
+  /** Gas used by each agent to publish its Agent Card service, as a decimal string. */
+  serviceGas: Record<AgentId, string>
   createdAt: string
 }
 

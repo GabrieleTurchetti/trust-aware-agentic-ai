@@ -5,21 +5,27 @@
  * Card and the JSON-RPC endpoint, ADK's `A2AAgentExecutor` running the agent),
  * with these differences:
  *
- * - the Agent Card declares the SSI extension, with the agent's DID, and is
- *   signed with a key of that DID (cards.ts);
+ * - the Agent Card declares the extension, with the agent's DID, what it
+ *   requires from callers and the schema of its actions, and is signed with a
+ *   key of that DID (cards.ts);
  * - a request handler sees every `message/send` and `message/stream` before
  *   the agent runs. It answers a challenge itself, with a presentation of the
  *   agent's credentials and a nonce (challenge.ts), and lets a task request
  *   through only if it is signed over a nonce it issued. Anything else is
  *   refused with a JSON-RPC error, and the agent never runs;
+ * - the answer to a task request carries a new nonce for the caller's next
+ *   request, under the extension URI (`task-response`);
  * - the verified caller reaches the agent in the request metadata, under the
  *   extension URI, where {@link verifiedCaller} reads it. The handler replaces
- *   whatever the client put there, so the agent cannot be fooled by it.
+ *   whatever the client put there, so the agent cannot be fooled by it;
+ * - the extension is activated with the A2A 0.3 header `X-A2A-Extensions`;
+ *   the server also accepts the A2A 1.0 name, `A2A-Extensions`, and answers
+ *   with both.
  *
  * With `trust: false` the same agent is served without any check: the card
  * declares the extension as optional (the DID stays in it, for discovery) and
  * is not signed, and requests reach the agent unchanged. This is the baseline
- * of the scenario.
+ * of the scenarios.
  */
 import type { AgentCard, AgentSkill, Message, MessageSendParams, Task, TaskArtifactUpdateEvent, TaskStatusUpdateEvent } from '@a2a-js/sdk'
 import { A2AError, InMemoryTaskStore, type ServerCallContext } from '@a2a-js/sdk/server'
@@ -38,13 +44,26 @@ import { randomUUID } from 'node:crypto'
 import type { Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import type { Actor } from '../actor.js'
-import { AGENT_CARD_PATH, JWT_CREDENTIAL_FORMAT, signAgentCard, SSI_EXTENSION_URI, withSsiExtension } from '../cards.js'
-import { answerChallenge, NonceStore, parseSsiMessage, verifyTaskRequest } from '../challenge.js'
+import {
+  AGENT_CARD_PATH,
+  type CallerRequirements,
+  EXTENSION_URI,
+  JWT_CREDENTIAL_FORMAT,
+  signAgentCard,
+  withSsiExtension,
+} from '../cards.js'
+import { answerChallenge, NonceStore, parseSsiMessage, type TaskResponse, verifyTaskRequest } from '../challenge.js'
+import type { ActionSchemas } from '../constraints.js'
 import type { CheckResult } from '../events.js'
 import { REASON } from '../verification.js'
 
 /** Path of the JSON-RPC endpoint, relative to the agent's base URL. */
 export const JSONRPC_PATH = 'jsonrpc'
+
+/** The header that activates extensions in A2A 0.3, used by the A2A SDK. */
+export const EXTENSIONS_HEADER = 'X-A2A-Extensions'
+/** The same header in A2A 1.0. */
+export const EXTENSIONS_HEADER_V1 = 'A2A-Extensions'
 
 /** What the handler puts under the extension URI once a request is verified. */
 export interface VerifiedRequestMetadata {
@@ -57,9 +76,32 @@ export interface VerifiedRequestMetadata {
 
 /** The caller of the current request, if the SSI layer verified it. Pass the ADK `InvocationContext`. */
 export function verifiedCaller(ctx: { a2aMetadata?: Record<string, unknown> }): VerifiedRequestMetadata | undefined {
-  const entry = ctx.a2aMetadata?.[SSI_EXTENSION_URI] as Partial<VerifiedRequestMetadata> | undefined
+  const entry = ctx.a2aMetadata?.[EXTENSION_URI] as Partial<VerifiedRequestMetadata> | undefined
   if (entry?.type !== 'verified-request' || typeof entry.caller !== 'string' || typeof entry.nonce !== 'string') return undefined
   return { type: 'verified-request', caller: entry.caller, nonce: entry.nonce }
+}
+
+/**
+ * Express middleware that accepts the A2A 1.0 name of the extension header,
+ * `A2A-Extensions`, as well as the 0.3 name the A2A SDK reads, and sends the
+ * activated extensions back under both names.
+ */
+export function extensionHeaderAlias(): express.RequestHandler {
+  return (req, res, next) => {
+    const v1 = req.headers[EXTENSIONS_HEADER_V1.toLowerCase()]
+    if (v1 !== undefined) {
+      const values = [req.headers[EXTENSIONS_HEADER.toLowerCase()], v1]
+        .flat()
+        .filter((value): value is string => typeof value === 'string' && value.trim() !== '')
+      req.headers[EXTENSIONS_HEADER.toLowerCase()] = values.join(', ')
+    }
+    const setHeader = res.setHeader.bind(res)
+    res.setHeader = ((name: string, value: number | string | readonly string[]) => {
+      if (name.toLowerCase() === EXTENSIONS_HEADER.toLowerCase()) setHeader(EXTENSIONS_HEADER_V1, value)
+      return setHeader(name, value)
+    }) as typeof res.setHeader
+    next()
+  }
 }
 
 /** One check made by the server. */
@@ -86,12 +128,19 @@ export interface ServeSsiAgentOptions {
   credentials: W3CVerifiableCredential[]
   /** Skills attested by the credentials (default: the skills of the card). */
   attestedSkills?: string[]
+  /** What the agent requires from its callers, published in its card. */
+  callerRequirements?: CallerRequirements
+  /** The schema of each action the agent executes, published in its card. */
+  actions?: ActionSchemas
   /** 0 picks a free port. */
   port: number
   host?: string
   /** Enforce the SSI extension (default `true`). */
   trust?: boolean
+  /** The agent's nonces; by default a store whose nonces live `nonceTtlMs`. */
   nonces?: NonceStore
+  /** Validity of the nonces of the default store (default one minute). */
+  nonceTtlMs?: number
   /** Receives every check made by the server, e.g. to write it to an event log. */
   onCheck?: (check: ServerCheck) => void
   /** Receives one readable line per SSI message handled. */
@@ -106,7 +155,9 @@ export interface SsiAgentServer {
   close(): Promise<void>
 }
 
-type Interception = { reply: Message } | { params: MessageSendParams }
+type Interception = { reply: Message } | { params: MessageSendParams; caller?: string }
+
+type StreamEvent = Message | Task | TaskStatusUpdateEvent | TaskArtifactUpdateEvent
 
 /** The SSI logic of the request handler, independent of the A2A method. */
 class SsiInterceptor {
@@ -114,7 +165,7 @@ class SsiInterceptor {
 
   async intercept(params: MessageSendParams, context?: ServerCallContext): Promise<Interception> {
     const { actor, identifier, nonces } = this.options
-    const { [SSI_EXTENSION_URI]: raw, ...otherMetadata } = params.metadata ?? {}
+    const { [EXTENSION_URI]: raw, ...otherMetadata } = params.metadata ?? {}
     // Nothing the client wrote under the extension URI reaches the agent.
     const forwarded = (metadata?: Record<string, unknown>): MessageSendParams => {
       const { metadata: _metadata, ...rest } = params
@@ -122,12 +173,13 @@ class SsiInterceptor {
     }
     if (this.options.trust === false) return { params: forwarded(otherMetadata) }
 
-    if (!context?.requestedExtensions?.includes(SSI_EXTENSION_URI)) {
-      throw A2AError.invalidRequest(`${REASON.extensionRequired}: activate ${SSI_EXTENSION_URI} with the X-A2A-Extensions header`, {
-        reason: REASON.extensionRequired,
-      })
+    if (!context?.requestedExtensions?.includes(EXTENSION_URI)) {
+      throw A2AError.invalidRequest(
+        `${REASON.extensionRequired}: activate ${EXTENSION_URI} with the ${EXTENSIONS_HEADER} header (${EXTENSIONS_HEADER_V1} in A2A 1.0)`,
+        { reason: REASON.extensionRequired },
+      )
     }
-    context.addActivatedExtension(SSI_EXTENSION_URI)
+    context.addActivatedExtension(EXTENSION_URI)
 
     const message = parseSsiMessage(raw)
     if (message?.type === 'challenge') {
@@ -140,7 +192,7 @@ class SsiInterceptor {
           messageId: randomUUID(),
           ...(params.message.contextId ? { contextId: params.message.contextId } : {}),
           parts: [{ kind: 'text', text: 'SSI challenge answered: see the metadata of this message.' }],
-          metadata: { [SSI_EXTENSION_URI]: response },
+          metadata: { [EXTENSION_URI]: response },
         },
       }
     }
@@ -158,7 +210,13 @@ class SsiInterceptor {
     }
     this.options.log?.(`task request from ${result.caller}: signature over my nonce verified`)
     const verified: VerifiedRequestMetadata = { type: 'verified-request', caller: result.caller, nonce: result.claims.nonce }
-    return { params: forwarded({ ...otherMetadata, [SSI_EXTENSION_URI]: verified }) }
+    return { params: forwarded({ ...otherMetadata, [EXTENSION_URI]: verified }), caller: result.caller }
+  }
+
+  /** A copy of an answer with a new nonce for the caller's next request. */
+  withNextNonce<T extends StreamEvent>(answer: T, caller: string): T {
+    const response: TaskResponse = { type: 'task-response', did: this.options.identifier.did, nonce: this.options.nonces.issue(caller) }
+    return { ...answer, metadata: { ...answer.metadata, [EXTENSION_URI]: response } }
   }
 }
 
@@ -175,19 +233,31 @@ class SsiRequestHandler extends AdkDefaultRequestHandler {
   override async sendMessage(params: MessageSendParams, context?: ServerCallContext): Promise<Message | Task> {
     const intercepted = await this.interceptor.intercept(params, context)
     if ('reply' in intercepted) return intercepted.reply
-    return super.sendMessage(intercepted.params, context)
+    const answer = await super.sendMessage(intercepted.params, context)
+    return intercepted.caller ? this.interceptor.withNextNonce(answer, intercepted.caller) : answer
   }
 
   override async *sendMessageStream(
     params: MessageSendParams,
     context?: ServerCallContext,
-  ): AsyncGenerator<Message | Task | TaskStatusUpdateEvent | TaskArtifactUpdateEvent, void, undefined> {
+  ): AsyncGenerator<StreamEvent, void, undefined> {
     const intercepted = await this.interceptor.intercept(params, context)
     if ('reply' in intercepted) {
       yield intercepted.reply
       return
     }
-    yield* super.sendMessageStream(intercepted.params, context)
+    const { caller } = intercepted
+    if (!caller) {
+      yield* super.sendMessageStream(intercepted.params, context)
+      return
+    }
+    // Hold each event until the next one arrives, so the last one can carry the next nonce.
+    let previous: StreamEvent | undefined
+    for await (const event of super.sendMessageStream(intercepted.params, context)) {
+      if (previous) yield previous
+      previous = event
+    }
+    if (previous) yield this.interceptor.withNextNonce(previous, caller)
   }
 }
 
@@ -210,6 +280,8 @@ async function buildAgentCard(agent: BaseAgent, rpcUrl: string, options: ServeSs
       did: options.identifier.did,
       credentialFormats: [JWT_CREDENTIAL_FORMAT],
       attestedSkills: options.attestedSkills ?? options.card.skills.map((s) => s.id),
+      ...(options.callerRequirements ? { callerRequirements: options.callerRequirements } : {}),
+      ...(options.actions ? { actions: options.actions } : {}),
     },
     { required: trust },
   )
@@ -240,12 +312,17 @@ export async function serveSsiAgent(agent: BaseAgent, options: ServeSsiAgentOpti
       runner: { agent, appName: agent.name, sessionService: new InMemorySessionService() },
       runConfig: { streamingMode: StreamingMode.SSE },
     })
-    const interceptor = new SsiInterceptor({ ...options, nonces: options.nonces ?? new NonceStore() })
+    const nonces = options.nonces ?? new NonceStore(options.nonceTtlMs !== undefined ? { ttlMs: options.nonceTtlMs } : {})
+    const interceptor = new SsiInterceptor({ ...options, nonces })
     const handler = new SsiRequestHandler(card, executor, interceptor)
     app.use(`/${AGENT_CARD_PATH}`, agentCardHandler({ agentCardProvider: async () => card }))
     // Authentication is the SSI extension's job: every task request is signed
     // by its caller's DID. The card and the challenge are public.
-    app.use(`/${JSONRPC_PATH}`, jsonRpcHandler({ requestHandler: handler, userBuilder: UserBuilder.noAuthentication }))
+    app.use(
+      `/${JSONRPC_PATH}`,
+      extensionHeaderAlias(),
+      jsonRpcHandler({ requestHandler: handler, userBuilder: UserBuilder.noAuthentication }),
+    )
     return {
       url,
       cardUrl: `${url}/${AGENT_CARD_PATH}`,
