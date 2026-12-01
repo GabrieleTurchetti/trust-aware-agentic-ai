@@ -100,6 +100,22 @@ export const REASON = {
   requestOutsideDelegation: 'request outside its delegation',
   budgetExceeded: 'delegated budget exceeded',
   currencyMismatch: 'currency mismatch',
+  actionMissing: 'missing action',
+  // The signed log and its roots (tasklog.ts, cosign.ts)
+  recordInvalid: 'invalid log record',
+  requestTask: 'request task mismatch',
+  responseVerified: 'response verified',
+  responseMissing: 'missing signed response',
+  responseInvalid: 'invalid signed response',
+  responseContent: 'response content mismatch',
+  receiptInvalid: 'invalid receipt',
+  logMatches: 'logs match',
+  logMismatch: 'logs differ',
+  proofInvalid: 'invalid inclusion proof',
+  cosigned: 'root co-signed',
+  cosignRefused: 'co-signature refused',
+  cosignMissing: 'no co-signature before the deadline',
+  cosignInvalid: 'invalid co-signature',
 } as const
 
 export type Reason = (typeof REASON)[keyof typeof REASON]

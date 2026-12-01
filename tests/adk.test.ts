@@ -11,14 +11,25 @@ import { BaseAgent, createEvent, type Event, type InvocationContext, LogLevel, s
 import {
   addServiceEndpoint,
   AGENT_CARD_SERVICE_TYPE,
+  anchorTask,
   type CallerRequirements,
   type ChainSetup,
+  collectCosignatures,
   createChallenge,
   createStatusChecker,
   ethereumAddressOf,
   EXTENSION_URI,
   fundAddress,
+  issueDelegation,
   issueSkillCredential,
+  jwtHash,
+  leafHash,
+  proveNested,
+  randomTaskId,
+  readTaskAnchor,
+  recordEntry,
+  taskTree,
+  verifyNestedInclusion,
   JWT_CREDENTIAL_FORMAT,
   REASON,
   setupLocalChain,
@@ -30,6 +41,7 @@ import {
   type VerifiableCredential,
 } from 'trust-aware-agentic-ai'
 import {
+  actionData,
   askRemoteAgent,
   type ClientCheck,
   EXTENSIONS_HEADER,
@@ -37,6 +49,7 @@ import {
   replyTexts,
   type ServerCheck,
   serveSsiAgent,
+  type VerifiedRequestMetadata,
   SsiClient,
   type SsiAgentServer,
   ssiClientFactory,
@@ -61,6 +74,35 @@ class EchoAgent extends BaseAgent {
     throw new Error('no live mode')
   }
 }
+
+/**
+ * Books flights under a delegation: answers a quote, confirms a booking at the
+ * amount reserved, and fails when asked to (no seat left).
+ */
+class BookingAgent extends BaseAgent {
+  readonly seen: VerifiedRequestMetadata[] = []
+
+  protected async *runAsyncImpl(ctx: InvocationContext): AsyncGenerator<Event, void, void> {
+    const request = verifiedCaller(ctx)
+    if (request) this.seen.push(request)
+    const text = (ctx.userContent?.parts ?? []).map((p) => p.text ?? '').join('')
+    const base = { invocationId: ctx.invocationId, author: this.name, branch: ctx.branch }
+    if (text.includes('no seat left')) {
+      yield createEvent({ ...base, errorCode: 'NO_SEAT', errorMessage: 'no seat left on AZ-1' })
+      return
+    }
+    const answer = request?.action
+      ? { status: 'confirmed', offer: 'AZ-1', charged: request.reservation?.amount ?? null }
+      : { offer: 'AZ-1', price: { amount: 320, currency: 'EUR' } }
+    yield createEvent({ ...base, content: { role: 'model', parts: [{ text: JSON.stringify(answer) }] } })
+  }
+
+  protected async *runLiveImpl(): AsyncGenerator<Event, void, void> {
+    throw new Error('no live mode')
+  }
+}
+
+const eur = (amount: number) => ({ amount, currency: 'EUR' })
 
 const CARD = {
   name: 'ITA Airways agent',
@@ -96,9 +138,10 @@ async function postMessage(url: string, params: MessageSendParams, headers: Reco
 describe('ADK agents with the SSI extension', { timeout: 120_000 }, () => {
   const data = tempDir('adk')
   let setup: ChainSetup | undefined
-  let caa: TestActor, ita: TestActor, booking: TestActor, plain: TestActor
+  let caa: TestActor, ita: TestActor, booking: TestActor, plain: TestActor, alice: TestActor, airline: TestActor
   let credential: VerifiableCredential
-  let server: SsiAgentServer, baseline: SsiAgentServer
+  let server: SsiAgentServer, baseline: SsiAgentServer, booker: SsiAgentServer
+  const bookingAgent = new BookingAgent({ name: 'booker', description: 'Books flights' })
   const serverChecks: ServerCheck[] = []
   const clientChecks: ClientCheck[] = []
   let client: SsiClient
@@ -126,8 +169,8 @@ describe('ADK agents with the SSI extension', { timeout: 120_000 }, () => {
   before(async () => {
     setLogLevel(LogLevel.ERROR)
     setup = await setupLocalChain({ port: TEST_PORTS.adk })
-    ;({ caa, ita, booking, plain } = await createActors(['caa', 'ita', 'booking', 'plain'], data.dir, setup.network))
-    for (const actor of [caa, ita, plain]) await fundAddress(setup.deployer, ethereumAddressOf(actor.id))
+    ;({ caa, ita, booking, plain, alice, airline } = await createActors(['caa', 'ita', 'booking', 'plain', 'alice', 'airline'], data.dir, setup.network))
+    for (const actor of [caa, ita, plain, airline, booking]) await fundAddress(setup.deployer, ethereumAddressOf(actor.id))
     const statusList = new StatusListIssuer(caa.actor, caa.id, { chainId: setup.network.chainId, address: setup.statusList })
     credential = await issueSkillCredential(caa.actor, {
       issuer: caa.id.did,
@@ -149,7 +192,18 @@ describe('ADK agents with the SSI extension', { timeout: 120_000 }, () => {
       })
     server = await serve(ita, true)
     baseline = await serve(plain, false)
-    for (const [agent, served] of [[ita, server], [plain, baseline]] as const) {
+    const airlineCredential = await issueSkillCredential(caa.actor, { issuer: caa.id.did, subject: airline.id.did, skill: FLIGHT_SKILL })
+    booker = await serveSsiAgent(bookingAgent, {
+      actor: airline.actor,
+      identifier: airline.id,
+      card: { ...CARD, name: 'Airline agent' },
+      credentials: [airlineCredential],
+      callerRequirements: REQUIREMENTS,
+      actions: ACTIONS,
+      port: 0,
+      onCheck: (check) => serverChecks.push(check),
+    })
+    for (const [agent, served] of [[ita, server], [plain, baseline], [airline, booker]] as const) {
       await addServiceEndpoint(agent.actor, agent.id.did, {
         id: `${agent.id.did}#agent-card`,
         type: AGENT_CARD_SERVICE_TYPE,
@@ -167,7 +221,8 @@ describe('ADK agents with the SSI extension', { timeout: 120_000 }, () => {
   after(async () => {
     await server?.close()
     await baseline?.close()
-    await closeActors({ caa, ita, booking, plain })
+    await booker?.close()
+    await closeActors({ caa, ita, booking, plain, alice, airline })
     await setup?.stop()
     data.cleanup()
   })
@@ -331,6 +386,126 @@ describe('ADK agents with the SSI extension', { timeout: 120_000 }, () => {
     assert.deepEqual(replyTexts(task), ['b', 'c'])
     assert.deepEqual(replyTexts({ ...(task as object), artifacts: [] } as unknown as typeof task), ['status'])
     assert.deepEqual(replyTexts(undefined), [])
+  })
+
+  describe('a task, logged on both sides', () => {
+    const taskId = randomTaskId()
+    let logged: SsiClient
+    let agent: Awaited<ReturnType<SsiClient['verifyAgent']>>
+    let chain: string[]
+    let confirmation: string
+    const book = (amount: number, options: { text?: string; delegations?: string[] } = {}) =>
+      logged.send(agent, {
+        ...(options.text ? { text: options.text } : {}),
+        data: actionData('flight.book', { traveller: 'Alice', maxAmount: eur(amount) }, { offer: 'AZ-1' }),
+        taskId,
+        step: 'booking',
+        ...(options.delegations !== undefined ? { delegations: options.delegations } : { delegations: chain }),
+      })
+    /** After a refusal the server gives no nonce: verify again. */
+    const reverify = async () => {
+      agent = await logged.verifyAgent(airline.id.did, policy())
+      assert.equal(agent.accepted, true, agent.reason)
+    }
+
+    before(async () => {
+      logged = new SsiClient({ actor: booking.actor, identifier: booking.id })
+      agent = await logged.verifyAgent(airline.id.did, policy())
+      const d0 = await issueDelegation(alice.actor, {
+        issuer: alice.id.did,
+        subject: booking.id.did,
+        onBehalfOf: alice.id.did,
+        actions: ['flight.book'],
+        constraints: { traveller: 'Alice', maxAmount: eur(400) },
+        expirationDate: new Date(Date.now() + 24 * 3600 * 1000),
+      })
+      const d1 = await issueDelegation(booking.actor, {
+        issuer: booking.id.did,
+        subject: airline.id.did,
+        onBehalfOf: alice.id.did,
+        actions: ['flight.book'],
+        constraints: { traveller: 'Alice', maxAmount: eur(350) },
+        parent: d0,
+        taskId,
+      })
+      chain = [d0.proof!.jwt as string, d1.proof!.jwt as string]
+    })
+
+    it('signs the answer to a quote, with a receipt of the request, and the client verifies both', async () => {
+      const quote = await logged.send(agent, { text: 'a quote for AZ-1', taskId, step: 'quote' })
+      assert.equal(quote.error, undefined)
+      assert.equal(quote.response?.ok, true, String(quote.response?.reason))
+      assert.deepEqual(JSON.parse(quote.text), { offer: 'AZ-1', price: eur(320) })
+      assert.ok(quote.leaves)
+      // Both logs hold the request, the receipt and the response; the client also holds its own receipt.
+      for (const leaf of [quote.leaves.request, quote.leaves.receipt, quote.leaves.response]) {
+        assert.ok(booker.taskLog.get(taskId, leafHash(leaf)), 'in the agent log')
+        assert.ok(logged.taskLog.get(taskId, leafHash(leaf)), 'in the client log')
+      }
+      assert.equal(booker.taskLog.get(taskId, leafHash(quote.leaves.clientReceipt)), undefined, 'not delivered yet')
+    })
+
+    it('checks the delegation chain before the agent runs, and settles the reservation when the task completes', async () => {
+      const booked = await book(320)
+      assert.equal(booked.error, undefined)
+      assert.equal(booked.response?.ok, true, String(booked.response?.reason))
+      confirmation = booked.leaves!.response
+      assert.deepEqual(JSON.parse(booked.text), { status: 'confirmed', offer: 'AZ-1', charged: eur(320) })
+      const seen = bookingAgent.seen.at(-1)!
+      assert.deepEqual(
+        [seen.caller, seen.taskId, seen.seq, seen.step, seen.action, seen.principal, seen.delegations],
+        [booking.id.did, taskId, 2, 'booking', 'flight.book', alice.id.did, chain.map(jwtHash)],
+      )
+      assert.deepEqual(seen.reservation?.amount, eur(320))
+      assert.deepEqual(serverChecks.at(-1)?.check, 'delegation chain')
+      assert.deepEqual(booker.ledger.status({ delegation: jwtHash(chain[1]!), limit: eur(350) }).spent, eur(320))
+      // The receipt of the quote's answer went with the booking request.
+      assert.ok(booker.taskLog.get(taskId, leafHash(logged.taskLog.entries(taskId).find((e) => e.claims.kind === 'receipt' && e.claims.iss === booking.id.did)!.record)))
+    })
+
+    it('refuses what the chain does not allow, before the agent runs', async () => {
+      const runs = bookingAgent.seen.length
+      const over = await book(100)
+      assert.match(over.error ?? '', /delegated budget exceeded/)
+      assert.equal(over.nextNonce, false)
+      await reverify()
+      assert.match((await book(10, { delegations: [] })).error ?? '', /missing delegation/)
+      await reverify()
+      assert.equal(bookingAgent.seen.length, runs, 'the agent never ran')
+    })
+
+    it('releases the reservation of a booking that fails', async () => {
+      const failed = await book(20, { text: 'no seat left' })
+      assert.equal(failed.error, undefined)
+      assert.equal((failed.reply as { status?: { state?: string } }).status?.state, 'failed')
+      assert.equal(failed.response?.ok, true, 'the failure is signed too')
+      assert.deepEqual(booker.ledger.status({ delegation: jwtHash(chain[1]!), limit: eur(350) }), {
+        delegation: jwtHash(chain[1]!),
+        limit: eur(350),
+        spent: eur(320),
+        reserved: eur(0),
+      })
+    })
+
+    it('closes the conversation: the agent signs its root, which is the client\'s too', async () => {
+      const closing = await logged.closeConversation(agent, taskId)
+      assert.equal(closing.ok, true, closing.reason)
+      assert.equal(closing.reason, REASON.logMatches)
+      assert.equal(logged.taskLog.subtreeRoot(taskId, airline.id.did, booking.id.did)?.record, closing.leaf)
+    })
+
+    it('has the root co-signed, anchors it, and proves the confirmation in it', async () => {
+      await recordEntry(booking.actor, booking.id, logged.taskLog, { taskId, step: 'trust-decision', payload: { agent: airline.id.did, outcome: 'accepted' } })
+      const tree = taskTree(logged.taskLog, taskId, booking.id.did)
+      const leaf = logged.taskLog.subtreeRoot(taskId, airline.id.did, booking.id.did)!.record
+      const outcomes = await collectCosignatures(booking.actor, taskId, tree, [{ did: airline.id.did, leaf }], logged.cosignTransport([agent]))
+      assert.deepEqual(outcomes.map((o) => [o.status, o.reason]), [['signed', REASON.cosigned]])
+      const location = { chainId: setup!.network.chainId, address: setup!.taskAnchor }
+      await anchorTask(booking.actor, booking.id, location, { taskId, root: tree.root, size: tree.size, outcomes, log: logged.taskLog })
+      assert.equal((await readTaskAnchor(booking.actor.provider, location, taskId))?.root, tree.root)
+      const proof = proveNested(logged.taskLog, taskId, booking.id.did, airline.id.did, leafHash(confirmation))
+      assert.equal(verifyNestedInclusion(leafHash(confirmation), proof, tree.root), true)
+    })
   })
 
   it('reports every client check', () => {

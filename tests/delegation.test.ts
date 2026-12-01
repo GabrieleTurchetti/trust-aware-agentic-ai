@@ -203,6 +203,8 @@ describe('delegation chains on a local chain', { timeout: 180_000 }, () => {
       messageId: 'message-1',
       content,
       taskId: task,
+      seq: 1,
+      step: 'booking',
       delegations: chain,
     })
     assert.deepEqual(signed.delegations, chain)
@@ -231,6 +233,8 @@ describe('delegation chains on a local chain', { timeout: 180_000 }, () => {
       messageId: 'message-2',
       content,
       taskId: task,
+      seq: 1,
+      step: 'booking',
       delegations: chain,
     })
     const checked = await verifyTaskRequest(a.hotel.actor, signed, { audience: did('hotel'), nonces, messageId: 'message-2', content })

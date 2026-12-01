@@ -39,6 +39,7 @@ export const TEST_PORTS = {
   anchor: 8556,
   trust: 8557,
   delegation: 8558,
+  tasklog: 8559,
 } as const
 
 /**

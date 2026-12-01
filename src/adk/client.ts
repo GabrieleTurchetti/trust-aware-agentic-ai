@@ -9,18 +9,24 @@
  *    binding, extension params, requested skill (cards.ts);
  * 2. it sends a challenge over A2A (`message/send`, extension activated with
  *    the `X-A2A-Extensions` header) and verifies the presentation in the
- *    answer: nonce, credentials, status bits, skill, trusted issuers
+ *    answer: nonce, credentials, status bits, skill, trust in the issuer
  *    (challenge.ts). The answer also carries the server's nonce.
  *
  * {@link SsiClient.send} then sends a task request signed over the server's
  * latest nonce, and keeps the new nonce that comes with the answer, so the
- * next request needs no new challenge. {@link SsiClient.remoteAgent} returns
- * an ADK `RemoteA2AAgent` that sends one signed request instead.
+ * next request needs no new challenge. A request of a task is a leaf of the
+ * task log: the client checks the server's signed response and receipt,
+ * signs its own receipt of the response, and records them all in its task
+ * log. {@link SsiClient.closeConversation} gets the server's signed root of
+ * the conversation and checks it against the client's own copy;
+ * {@link SsiClient.cosignTransport} carries the co-sign requests (cosign.ts).
+ * {@link SsiClient.remoteAgent} returns an ADK `RemoteA2AAgent` that sends one
+ * signed request instead.
  *
  * With `trust: false` nothing is verified: the client still resolves the DID
  * to find the card, but does not check it, and the requests are plain A2A.
  */
-import type { AgentCard, Message, MessageSendParams, Task } from '@a2a-js/sdk'
+import type { AgentCard, Message, MessageSendParams, Part, Task } from '@a2a-js/sdk'
 import {
   type AfterArgs,
   type BeforeArgs,
@@ -37,10 +43,22 @@ import { randomUUID } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import type { Actor } from '../actor.js'
 import { agentCardServices, EXTENSION_URI, fetchAgentCard, resolveAndVerifyAgentCard } from '../cards.js'
-import { createChallenge, DEFAULT_NONCE_TTL_MS, parseSsiMessage, signTaskRequest, verifyChallengeResponse } from '../challenge.js'
+import {
+  createChallenge,
+  DEFAULT_NONCE_TTL_MS,
+  parseSsiMessage,
+  type SsiMessage,
+  signTaskRequest,
+  type TaskResponseVerification,
+  verifyChallengeResponse,
+  verifyTaskResponse,
+} from '../challenge.js'
+import type { CosignTransport } from '../cosign.js'
 import type { CheckResult } from '../events.js'
 import { resolveDidDocument } from '../identity.js'
+import { conversationTree, signReceipt, type SubtreeRootCheck, TaskLog, verifySubtreeRoot } from '../tasklog.js'
 import { REASON, type StatusChecker, type TrustEvaluator } from '../verification.js'
+import { answerPayload } from './parts.js'
 
 /** Adds the SSI extension to the `X-A2A-Extensions` header of every call. */
 class SsiExtensionInterceptor implements CallInterceptor {
@@ -90,7 +108,7 @@ export interface AgentPolicy {
 
 /** One check made by the client. */
 export interface ClientCheck {
-  check: 'Agent Card' | 'presentation'
+  check: 'Agent Card' | 'presentation' | 'response' | 'subtree root'
   /** DID of the agent being verified. */
   did: string
   name: string
@@ -121,6 +139,8 @@ export interface SsiClientOptions {
   nonceTtlMs?: number
   /** Reads status bits; required for credentials with a status entry. */
   statusChecker?: StatusChecker
+  /** The client's task log (default: in memory). */
+  taskLog?: TaskLog
   /** Receives every check, e.g. to write it to an event log. */
   onCheck?: (check: ClientCheck) => void
   /** Receives one readable line per step. */
@@ -133,18 +153,20 @@ export function adkAgentName(name: string): string {
   return /^[a-z_]/.test(id) ? id : `agent_${id}`
 }
 
-function messageOf(text: string, options: { metadata?: Record<string, unknown>; contextId?: string } = {}): MessageSendParams {
+function messageOf(parts: Part[], options: { metadata?: Record<string, unknown>; contextId?: string } = {}): MessageSendParams {
   return {
     message: {
       kind: 'message',
       role: 'user',
       messageId: randomUUID(),
-      parts: [{ kind: 'text', text }],
+      parts,
       ...(options.contextId ? { contextId: options.contextId } : {}),
     },
     ...(options.metadata ? { metadata: options.metadata } : {}),
   }
 }
+
+const textPart = (text: string): Part => ({ kind: 'text', text })
 
 /** The text parts of an A2A answer: a message's parts, or a task's artifacts (its status message if it has none). */
 export function replyTexts(reply: Message | Task | undefined): string[] {
@@ -158,10 +180,29 @@ export function replyTexts(reply: Message | Task | undefined): string[] {
 
 /** What a task request sends. */
 export interface SendInput {
-  /** The text of the message, e.g. a JSON request. */
-  text: string
-  /** The A2A context the message belongs to, e.g. the task it is part of. */
+  /** The text of the message. */
+  text?: string
+  /** A data part, e.g. a delegated action and its constraints (`actionData`). */
+  data?: Record<string, unknown>
+  /** The A2A context the message belongs to (default: the task, if any). */
   contextId?: string
+  /** The task the request belongs to: the request, the answer and the receipts become leaves of the conversation. */
+  taskId?: string
+  /** The step of the task, e.g. `quote` or `booking` (required with a task). */
+  step?: string
+  /** The delegation chain the request is made under, root first. */
+  delegations?: string[]
+}
+
+/** The leaves of one exchange of a task, as recorded. */
+export interface ExchangeLeaves {
+  request: string
+  /** The server's receipt of the request. */
+  receipt: string
+  /** The server's signed response. */
+  response: string
+  /** The client's receipt of the response, sent with the next request or when closing. */
+  clientReceipt: string
 }
 
 /** The answer to a task request. */
@@ -175,15 +216,31 @@ export interface SendResult {
   error?: string
   /** `true` when the answer brought a new nonce of the server for the next request. */
   nextNonce: boolean
+  /** For a request of a task: the check of the server's signed response and receipt. */
+  response?: TaskResponseVerification
+  /** For a request of a task whose response verified: the leaves of the exchange. */
+  leaves?: ExchangeLeaves
+  durationMs: number
+}
+
+/** The outcome of closing a conversation. */
+export interface ConversationClosing extends SubtreeRootCheck {
+  /** The server's signed `subtree-root` leaf, recorded when the logs match. */
+  leaf?: string
   durationMs: number
 }
 
 export class SsiClient {
   readonly trust: boolean
+  /** The client's task log. */
+  readonly taskLog: TaskLog
   private readonly a2aClients = new Map<string, Promise<Client>>()
+  /** The client's receipts not yet delivered, by agent and task. */
+  private readonly pendingReceipts = new Map<string, string[]>()
 
   constructor(private readonly options: SsiClientOptions) {
     this.trust = options.trust !== false
+    this.taskLog = options.taskLog ?? new TaskLog()
   }
 
   get did(): string {
@@ -200,6 +257,12 @@ export class SsiClient {
       this.a2aClients.set(key, client)
     }
     return client
+  }
+
+  private record(check: ClientCheck['check'], agent: VerifiedAgent, result: CheckResult): void {
+    const entry: ClientCheck = { check, did: agent.did, name: agent.name, result }
+    agent.checks.push(entry)
+    this.options.onCheck?.(entry)
   }
 
   /**
@@ -252,7 +315,7 @@ export class SsiClient {
     const challengeStart = performance.now()
     try {
       const client = await this.a2aClient(card)
-      const reply = await client.sendMessage(messageOf('SSI challenge', { metadata: { [EXTENSION_URI]: challenge } }))
+      const reply = await client.sendMessage(messageOf([textPart('SSI challenge')], { metadata: { [EXTENSION_URI]: challenge } }))
       response = reply.kind === 'message' ? (reply as Message).metadata?.[EXTENSION_URI] : undefined
     } catch (e) {
       const result: CheckResult = {
@@ -288,19 +351,39 @@ export class SsiClient {
     }
   }
 
+  private pendingKey(agent: VerifiedAgent, taskId: string): string {
+    return `${agent.did} ${taskId}`
+  }
+
   /**
    * Sends a task request to a verified agent with `message/send`. With the
    * trust layer, the request is signed over the agent's latest nonce, which
    * is used up; the answer brings the next one, kept in `agent.serverNonce`.
    * A refused request (an error from the server) brings none: verify the agent
    * again before the next request.
+   *
+   * A request of a task (`taskId` and `step`) is sent in the task's context
+   * with the next exchange number of the conversation, and with the client's
+   * receipts of the server's earlier responses. The server's signed response
+   * and receipt are verified; when they are valid, the exchange is recorded
+   * in the task log with the client's own receipt of the response.
    */
   async send(agent: VerifiedAgent, input: SendInput): Promise<SendResult> {
     if (!agent.card) throw new Error(`no Agent Card for ${agent.name}`)
     if (!agent.accepted) throw new Error(`${agent.name} was not accepted: ${agent.reason}`)
+    if (input.taskId !== undefined && !input.step) throw new Error('a request of a task needs its step')
     const start = performance.now()
     const elapsed = () => Math.round((performance.now() - start) * 100) / 100
-    const params = messageOf(input.text, input.contextId ? { contextId: input.contextId } : {})
+    const parts: Part[] = [
+      ...(input.text !== undefined ? [textPart(input.text)] : []),
+      ...(input.data !== undefined ? [{ kind: 'data' as const, data: input.data }] : []),
+    ]
+    const contextId = input.contextId ?? input.taskId
+    const params = messageOf(parts, contextId ? { contextId } : {})
+    const task = this.trust && input.taskId !== undefined ? { taskId: input.taskId, step: input.step! } : undefined
+    const pendingKey = task ? this.pendingKey(agent, task.taskId) : undefined
+    let request: string | undefined
+    let salt: string | undefined
     if (this.trust) {
       const nonce = agent.serverNonce
       if (!nonce) throw new Error(`no nonce from ${agent.name}: verify it again before sending another request`)
@@ -310,8 +393,13 @@ export class SsiClient {
         nonce,
         messageId: params.message.messageId,
         content: params.message.parts,
+        ...(task ? { taskId: task.taskId, seq: this.taskLog.nextSeq(task.taskId, this.did, agent.did), step: task.step } : {}),
+        ...(input.delegations ? { delegations: input.delegations } : {}),
+        ...(pendingKey ? { receipts: this.pendingReceipts.get(pendingKey) ?? [] } : {}),
       })
       params.metadata = { [EXTENSION_URI]: signed }
+      request = signed.request
+      salt = signed.salt
     }
     let reply: Message | Task
     try {
@@ -319,12 +407,89 @@ export class SsiClient {
     } catch (e) {
       return { text: '', parts: [], error: (e as Error).message, nextNonce: false, durationMs: elapsed() }
     }
-    const response = parseSsiMessage(reply.metadata?.[EXTENSION_URI])
-    const nextNonce = this.trust && response?.type === 'task-response' && response.did === agent.did
-    if (nextNonce) agent.serverNonce = response.nonce
-    const parts = replyTexts(reply)
-    this.options.log?.(`${agent.name}: answered in ${elapsed().toFixed(0)} ms${nextNonce ? ', with a new nonce' : ''}`)
-    return { reply, text: parts.join(''), parts, nextNonce, durationMs: elapsed() }
+    const answer = reply.metadata?.[EXTENSION_URI]
+    const message = parseSsiMessage(answer)
+    const nextNonce = this.trust && message?.type === 'task-response' && message.did === agent.did
+    if (nextNonce && message?.type === 'task-response') agent.serverNonce = message.nonce
+    const texts = replyTexts(reply)
+    const result: SendResult = { reply, text: texts.join(''), parts: texts, nextNonce, durationMs: elapsed() }
+
+    if (task && request && salt && pendingKey) {
+      // The request was accepted: the receipts it carried were delivered.
+      this.pendingReceipts.delete(pendingKey)
+      const payload = answerPayload(reply)
+      const check = await verifyTaskResponse(this.options.actor, answer, { server: agent.did, request, content: payload })
+      this.record('response', agent, check)
+      result.response = check
+      if (check.ok && message?.type === 'task-response') {
+        this.taskLog.record(request, { payload: params.message.parts, salt })
+        this.taskLog.record(message.receipt!)
+        this.taskLog.record(message.response!, { payload, salt: message.salt! })
+        const clientReceipt = await signReceipt(this.options.actor, this.options.identifier, message.response!)
+        this.taskLog.record(clientReceipt)
+        this.pendingReceipts.set(pendingKey, [clientReceipt])
+        result.leaves = { request, receipt: message.receipt!, response: message.response!, clientReceipt }
+      }
+    }
+    result.durationMs = elapsed()
+    this.options.log?.(`${agent.name}: answered in ${result.durationMs.toFixed(0)} ms${nextNonce ? ', with a new nonce' : ''}`)
+    return result
+  }
+
+  /** Sends an SSI message that does not run the agent (close, co-sign request) and returns the SSI answer. */
+  private async exchange(agent: VerifiedAgent, message: SsiMessage, contextId: string, text: string): Promise<unknown> {
+    if (!agent.card) throw new Error(`no Agent Card for ${agent.name}`)
+    const reply = await (await this.a2aClient(agent.card)).sendMessage(
+      messageOf([textPart(text)], { metadata: { [EXTENSION_URI]: message }, contextId }),
+    )
+    return reply.metadata?.[EXTENSION_URI]
+  }
+
+  /**
+   * Closes the conversation of a task with an agent: sends the client's last
+   * receipts, gets the agent's signed root of the conversation, and checks it
+   * against the client's own copy. When they match, the root enters the
+   * client's task log, and so its task tree.
+   */
+  async closeConversation(agent: VerifiedAgent, taskId: string): Promise<ConversationClosing> {
+    const start = performance.now()
+    const elapsed = () => Math.round((performance.now() - start) * 100) / 100
+    const key = this.pendingKey(agent, taskId)
+    let answer: unknown
+    let error: string | undefined
+    try {
+      answer = await this.exchange(agent, { type: 'close', did: this.did, taskId, receipts: this.pendingReceipts.get(key) ?? [] }, taskId, 'SSI close')
+    } catch (e) {
+      error = (e as Error).message
+    }
+    const message = parseSsiMessage(answer)
+    let closing: ConversationClosing
+    if (message?.type !== 'subtree-root' || message.did !== agent.did) {
+      const ours = conversationTree(this.taskLog, taskId, this.did, agent.did)
+      closing = { ok: false, reason: REASON.responseMissing, ours: { root: ours.root, size: ours.size }, durationMs: elapsed() }
+      this.record('subtree root', agent, { ok: false, reason: closing.reason, durationMs: closing.durationMs, details: { ...(error ? { message: error } : {}) } })
+      return closing
+    }
+    this.pendingReceipts.delete(key)
+    const check = await verifySubtreeRoot(this.options.actor, message.leaf, { server: agent.did, client: this.did, taskId, log: this.taskLog })
+    if (check.ok) this.taskLog.record(message.leaf)
+    closing = { ...check, leaf: message.leaf, durationMs: elapsed() }
+    this.record('subtree root', agent, {
+      ok: check.ok,
+      reason: check.reason,
+      durationMs: closing.durationMs,
+      details: { ours: check.ours, theirs: check.claims ? { root: check.claims.root, size: check.claims.size } : undefined },
+    })
+    return closing
+  }
+
+  /** Carries co-sign requests to the agents (cosign.ts), by their DID. */
+  cosignTransport(agents: VerifiedAgent[]): CosignTransport {
+    return async (target, request) => {
+      const agent = agents.find((a) => a.did === target.did)
+      if (!agent) throw new Error(`no verified agent with DID ${target.did}`)
+      return this.exchange(agent, request, request.taskId, 'SSI co-sign request')
+    }
   }
 
   /**
