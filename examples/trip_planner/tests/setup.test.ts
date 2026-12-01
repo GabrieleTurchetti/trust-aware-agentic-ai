@@ -81,7 +81,8 @@ describe('the setup', { timeout: 180_000 }, () => {
     try {
       const staycheck = hardhatAccount(ACTORS.staycheck.account)
       assert.equal(ACTORS.staycheck.account, 20)
-      assert.ok((await provider.getBalance(staycheck.address)) >= parseEther('1'))
+      // Funded with 10 ETH, less what StayCheck already spent on its own transactions.
+      assert.ok((await provider.getBalance(staycheck.address)) >= parseEther('9'))
     } finally {
       provider.destroy()
     }

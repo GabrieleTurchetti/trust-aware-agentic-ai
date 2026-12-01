@@ -12,6 +12,7 @@ import type { AgentId } from '../world/cast.js'
  */
 export const TEST_CHAIN_PORTS = {
   setup: 8571,
+  trust: 8572,
 } as const
 
 /**
@@ -20,6 +21,13 @@ export const TEST_CHAIN_PORTS = {
  */
 export const TEST_AGENT_PORTS = {
   setup: agentPorts(9411),
+  trust: agentPorts(9421),
+} as const
+
+/** Port of the issuers' web of each test file: the last of its ten ports. */
+export const TEST_ISSUERS_WEB_PORTS = {
+  setup: 9419,
+  trust: 9429,
 } as const
 
 function agentPorts(first: number): Record<AgentId, number> {

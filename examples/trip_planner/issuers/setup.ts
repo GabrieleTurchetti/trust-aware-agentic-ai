@@ -16,10 +16,14 @@
  *    at every run);
  * 3. every agent publishes the URL of its Agent Card as an `AgentCard`
  *    service of its DID document: one registry transaction each;
- * 4. `data/deployment.json`, which every other command reads.
- *
- * The credentials, endorsements and revocations are added in the next phases
- * of the implementation.
+ * 4. the issuers issue the agents' skill credentials, each with an entry in
+ *    the issuer's on-chain status list; every agent keeps its credential;
+ * 5. the issuers issue the endorsements of the Web of Trust, each with a
+ *    status entry; every endorsed issuer publishes the list of the
+ *    endorsements it received on the issuers' web, at the URL of an
+ *    `EndorsementList` service of its DID document;
+ * 6. the Civil Aviation Authority revokes Flight Agent B's credential;
+ * 7. `data/deployment.json`, which every other command reads.
  */
 import { mkdirSync, rmSync } from 'node:fs'
 import path from 'node:path'
@@ -30,18 +34,41 @@ import {
   AGENT_CARD_SERVICE_TYPE,
   agentCardUrl,
   chainIdAt,
+  credentialJwt,
   deployTrustContracts,
+  ENDORSEMENT_LIST_SERVICE_TYPE,
+  endorsementListDocument,
   ethereumAddressOf,
   fundAddress,
   HARDHAT_CHAIN_ID,
   hardhatWallet,
+  issueEndorsement,
+  issueSkillCredential,
+  jwtHash,
   NETWORK_NAME,
+  StatusListIssuer,
+  type VerifiableCredential,
   verifyServiceEndpoint,
 } from 'trust-aware-agentic-ai'
 import { createWorldActor, type WorldActor } from '../world/actors.js'
-import { ACTOR_IDS, ACTORS, type ActorId, AGENT_IDS, AGENTS, type AgentId, agentBaseUrl, DEMO_AGENT_PORTS } from '../world/cast.js'
+import {
+  ACTOR_IDS,
+  ACTORS,
+  type ActorId,
+  AGENT_IDS,
+  AGENTS,
+  type AgentId,
+  agentBaseUrl,
+  DEMO_AGENT_PORTS,
+  DEMO_ISSUERS_WEB_PORT,
+  ENDORSEMENTS,
+  type IssuerId,
+  ISSUERS,
+  SKILL_CREDENTIALS,
+} from '../world/cast.js'
 import { isMain, runMain } from '../world/cli.js'
 import { DEFAULT_DATA_DIR, DEMO_RPC_URL, type Deployment, writeDeployment } from '../world/deployment.js'
+import { endorsementListUrl, publishEndorsementList } from './web.js'
 
 export interface SetupOptions {
   /** JSON-RPC URL of a running chain. */
@@ -50,6 +77,8 @@ export interface SetupOptions {
   dataDir: string
   /** Ports of the agents' A2A servers (default: the demo's, 9401 to 9407). */
   agentPorts?: Record<AgentId, number>
+  /** Port of the issuers' web (default: the demo's, 9409). */
+  issuersWebPort?: number
   /** Prints one readable step. */
   step?: (line: string) => void
 }
@@ -62,6 +91,8 @@ export interface World {
 
 /** Every actor needs some ETH to send its own transactions; Hardhat funds accounts #0 to #19 only. */
 const MIN_BALANCE = parseEther('1')
+/** What the setup gives an actor whose account Hardhat does not fund, in ETH. */
+const FUNDING = '10'
 
 export async function setupWorld(options: SetupOptions): Promise<World> {
   const step = options.step ?? (() => {})
@@ -74,6 +105,7 @@ export async function setupWorld(options: SetupOptions): Promise<World> {
   }
   const dataDir = path.resolve(options.dataDir)
   const agentPorts = { ...(options.agentPorts ?? DEMO_AGENT_PORTS) }
+  const issuersWebPort = options.issuersWebPort ?? DEMO_ISSUERS_WEB_PORT
   rmSync(dataDir, { recursive: true, force: true })
   mkdirSync(dataDir, { recursive: true })
 
@@ -107,7 +139,7 @@ export async function setupWorld(options: SetupOptions): Promise<World> {
     for (const id of ACTOR_IDS) {
       const address = ethereumAddressOf(get(id).identifier)
       if ((await deployer.provider!.getBalance(address)) < MIN_BALANCE) {
-        await fundAddress(deployer, address)
+        await fundAddress(deployer, address, FUNDING)
         step(`  funded ${ACTORS[id].name} (account #${ACTORS[id].account} is not funded by Hardhat)`)
       }
     }
@@ -127,7 +159,86 @@ export async function setupWorld(options: SetupOptions): Promise<World> {
       step(`  ${AGENTS[id].name.padEnd(26)} ${service.serviceEndpoint}  (${Number(serviceGas[id]).toLocaleString('en-US')} gas)`)
     }
 
-    // 4. The deployment file.
+    // Every issuer has one status list, keyed by its identity; it keeps its next index in the data folder.
+    const statusLists = new Map<IssuerId, StatusListIssuer>()
+    const statusList = (id: IssuerId) => {
+      let list = statusLists.get(id)
+      if (!list) {
+        const { actor, identifier } = get(id)
+        list = new StatusListIssuer(actor, identifier, { chainId, address: contracts.statusList }, {
+          stateFile: path.join(dataDir, `${id}.status-list.json`),
+        })
+        statusLists.set(id, list)
+      }
+      return list
+    }
+
+    // 4. Skill credentials, each with a status entry of its issuer; every agent keeps its own.
+    step('Skill credentials:')
+    const credentials = {} as Deployment['credentials']
+    const issued = new Map<AgentId, VerifiableCredential>()
+    for (const id of AGENT_IDS) {
+      const { issuer } = SKILL_CREDENTIALS[id]
+      const list = statusList(issuer)
+      const statusIndex = list.allocateIndex()
+      const credential = await issueSkillCredential(get(issuer).actor, {
+        issuer: dids[issuer],
+        subject: dids[id],
+        skill: AGENTS[id].skill,
+        credentialStatus: list.entry(statusIndex),
+      })
+      await get(id).actor.agent.dataStoreSaveVerifiableCredential({ verifiableCredential: credential })
+      issued.set(id, credential)
+      credentials[id] = { issuer, skill: AGENTS[id].skill, statusIndex, hash: jwtHash(credentialJwt(credential)) }
+      step(`  ${ISSUERS[issuer].name.padEnd(26)} → ${AGENTS[id].name.padEnd(26)} ${AGENTS[id].skill} (status index ${statusIndex})`)
+    }
+
+    // 5. Endorsements, published by the endorsed issuers on the issuers' web.
+    step(`Endorsements, each listed by the endorsed issuer on the issuers' web (http://localhost:${issuersWebPort}/issuers/<issuer>/endorsements.json):`)
+    const endorsements: Deployment['endorsements'] = []
+    const received = new Map<IssuerId, VerifiableCredential[]>()
+    for (const { endorser, endorsed, scope, weight } of ENDORSEMENTS) {
+      const list = statusList(endorser)
+      const statusIndex = list.allocateIndex()
+      const credential = await issueEndorsement(get(endorser).actor, {
+        issuer: dids[endorser],
+        subject: dids[endorsed],
+        scope: [...scope],
+        weight,
+        credentialStatus: list.entry(statusIndex),
+      })
+      await get(endorsed).actor.agent.dataStoreSaveVerifiableCredential({ verifiableCredential: credential })
+      received.set(endorsed, [...(received.get(endorsed) ?? []), credential])
+      endorsements.push({ endorser, endorsed, scope: [...scope], weight, statusIndex, hash: jwtHash(credentialJwt(credential)) })
+      step(`  ${ISSUERS[endorser].name.padEnd(26)} → ${ISSUERS[endorsed].name.padEnd(26)} ${scope.join(', ')}, weight ${weight}`)
+    }
+    const endorsementServiceGas: Deployment['endorsementServiceGas'] = {}
+    for (const [endorsed, list] of received) {
+      const { actor, identifier } = get(endorsed)
+      publishEndorsementList(dataDir, endorsed, endorsementListDocument(identifier.did, list))
+      const txHash = await addServiceEndpoint(actor, identifier.did, {
+        id: `${identifier.did}#endorsements`,
+        type: ENDORSEMENT_LIST_SERVICE_TYPE,
+        serviceEndpoint: endorsementListUrl(issuersWebPort, endorsed),
+      })
+      endorsementServiceGas[endorsed] = String((await deployer.provider!.getTransactionReceipt(txHash))?.gasUsed ?? 0n)
+    }
+
+    // 6. Revocations.
+    const revocations: Deployment['revocations'] = []
+    for (const id of AGENT_IDS) {
+      const { issuer, revoked } = SKILL_CREDENTIALS[id]
+      if (!revoked) continue
+      const { statusIndex } = credentials[id]
+      const { txHash, gasUsed } = await statusList(issuer).revoke(statusIndex)
+      revocations.push({ issuer, holder: id, statusIndex, txHash, gasUsed: gasUsed.toString() })
+      step(
+        `Revocation: the ${ISSUERS[issuer].name} revokes ${AGENTS[id].name}'s credential ` +
+          `(status index ${statusIndex}, ${gasUsed.toLocaleString('en-US')} gas)`,
+      )
+    }
+
+    // 7. The deployment file.
     const deployment: Deployment = {
       network,
       contracts: { registry: contracts.registry, statusList: contracts.statusList, taskAnchor: contracts.taskAnchor },
@@ -140,6 +251,11 @@ export async function setupWorld(options: SetupOptions): Promise<World> {
       dids,
       agentPorts,
       serviceGas,
+      issuersWebPort,
+      credentials,
+      endorsements,
+      endorsementServiceGas,
+      revocations,
       createdAt: new Date().toISOString(),
     }
     const deploymentFile = writeDeployment(deployment)

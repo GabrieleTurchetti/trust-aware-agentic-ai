@@ -40,7 +40,7 @@ import { agentCardServices, EXTENSION_URI, fetchAgentCard, resolveAndVerifyAgent
 import { createChallenge, DEFAULT_NONCE_TTL_MS, parseSsiMessage, signTaskRequest, verifyChallengeResponse } from '../challenge.js'
 import type { CheckResult } from '../events.js'
 import { resolveDidDocument } from '../identity.js'
-import { REASON, type StatusChecker } from '../verification.js'
+import { REASON, type StatusChecker, type TrustEvaluator } from '../verification.js'
 
 /** Adds the SSI extension to the `X-A2A-Extensions` header of every call. */
 class SsiExtensionInterceptor implements CallInterceptor {
@@ -77,8 +77,15 @@ export interface AgentCandidate {
 /** What the client requires from an agent. */
 export interface AgentPolicy {
   skill: string
-  /** DIDs of the issuers the client accepts for the skill credential. */
-  trustedIssuers: string[]
+  /** DIDs of the issuers the client accepts for the skill credential (a fixed list). */
+  trustedIssuers?: string[]
+  /**
+   * Decides whether to trust the issuer of the agent's valid skill
+   * credential, e.g. a Web of Trust score against the threshold of the action
+   * (`trustEvaluator` in trust.ts). With neither a list nor an evaluator, any
+   * issuer is accepted.
+   */
+  evaluator?: TrustEvaluator
 }
 
 /** One check made by the client. */
@@ -263,7 +270,8 @@ export class SsiClient {
       issuedAt,
       maxAgeMs: this.options.nonceTtlMs ?? DEFAULT_NONCE_TTL_MS,
       skill: policy.skill,
-      trustedIssuers: policy.trustedIssuers,
+      ...(policy.trustedIssuers ? { trustedIssuers: policy.trustedIssuers } : {}),
+      ...(policy.evaluator ? { evaluator: policy.evaluator } : {}),
       ...(this.options.statusChecker ? { statusChecker: this.options.statusChecker } : {}),
     })
     // The time of the round trip, not only of the verification.

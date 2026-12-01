@@ -100,6 +100,72 @@ export const AGENT_IDS = Object.keys(AGENTS) as AgentId[]
 export const ISSUER_IDS = Object.keys(ISSUERS) as IssuerId[]
 export const ACTOR_IDS = Object.keys(ACTORS) as ActorId[]
 
+/**
+ * The AI Assistant's trust anchors: the issuers it trusts directly, each for
+ * some skills. An anchor scores 1 within its skills.
+ */
+export const ASSISTANT_ANCHORS: Readonly<Partial<Record<IssuerId, readonly Skill[]>>> = {
+  caa: [SKILL.flight],
+  nta: [SKILL.hotel, SKILL.tour],
+  'central-bank': [SKILL.currency],
+}
+
+/** An `EndorsementCredential`: the endorser vouches for the endorsed issuer, for some skills. */
+export interface EndorsementSpec {
+  endorser: IssuerId
+  endorsed: IssuerId
+  scope: readonly Skill[]
+  weight: number
+}
+
+/** The endorsements of the Web of Trust. Acme Certifications and StayCheck vouch for each other: a Sybil ring. */
+export const ENDORSEMENTS: readonly EndorsementSpec[] = [
+  { endorser: 'nta', endorsed: 'hotel-registry', scope: [SKILL.hotel], weight: 0.9 },
+  { endorser: 'hotel-registry', endorsed: 'city-hotels-guild', scope: [SKILL.hotel], weight: 0.7 },
+  { endorser: 'nta', endorsed: 'guides-association', scope: [SKILL.tour], weight: 0.9 },
+  { endorser: 'guides-association', endorsed: 'tourism-board', scope: [SKILL.tour], weight: 0.8 },
+  { endorser: 'nta', endorsed: 'tourism-board', scope: [SKILL.tour], weight: 0.6 },
+  { endorser: 'central-bank', endorsed: 'financial-authority', scope: [SKILL.currency], weight: 0.95 },
+  { endorser: 'acme', endorsed: 'staycheck', scope: [SKILL.hotel], weight: 1 },
+  { endorser: 'staycheck', endorsed: 'acme', scope: [SKILL.hotel], weight: 1 },
+]
+
+/** Who issues each agent's skill credential; the Civil Aviation Authority revokes Flight Agent B's. */
+export const SKILL_CREDENTIALS: Readonly<Record<AgentId, { issuer: IssuerId; revoked?: boolean }>> = {
+  flight: { issuer: 'caa' },
+  hotel: { issuer: 'hotel-registry' },
+  currency: { issuer: 'financial-authority' },
+  tours: { issuer: 'tourism-board' },
+  'flight-b': { issuer: 'caa', revoked: true },
+  'hotel-b': { issuer: 'acme' },
+  'hotel-c': { issuer: 'city-hotels-guild' },
+}
+
+/** The score of every issuer for its skill, as the AI Assistant sees it. */
+export const EXPECTED_ISSUER_SCORES: Readonly<Record<IssuerId, { skill: Skill; score: number }>> = {
+  caa: { skill: SKILL.flight, score: 1 },
+  nta: { skill: SKILL.hotel, score: 1 },
+  'central-bank': { skill: SKILL.currency, score: 1 },
+  'hotel-registry': { skill: SKILL.hotel, score: 0.9 },
+  'guides-association': { skill: SKILL.tour, score: 0.9 },
+  'financial-authority': { skill: SKILL.currency, score: 0.95 },
+  'tourism-board': { skill: SKILL.tour, score: 0.888 },
+  'city-hotels-guild': { skill: SKILL.hotel, score: 0.63 },
+  acme: { skill: SKILL.hotel, score: 0 },
+  staycheck: { skill: SKILL.hotel, score: 0 },
+}
+
+/** What the AI Assistant must decide about each agent, and why. */
+export const EXPECTED_DECISIONS: Readonly<Record<AgentId, { accepted: boolean; reason: string; score?: number }>> = {
+  flight: { accepted: true, reason: 'accepted', score: 1 },
+  hotel: { accepted: true, reason: 'accepted', score: 0.9 },
+  currency: { accepted: true, reason: 'accepted', score: 0.95 },
+  tours: { accepted: true, reason: 'accepted', score: 0.888 },
+  'flight-b': { accepted: false, reason: 'revoked credential' },
+  'hotel-b': { accepted: false, reason: 'no trust path', score: 0 },
+  'hotel-c': { accepted: false, reason: 'trust score below threshold', score: 0.63 },
+}
+
 /** Ports of the agents in the demo: 9401 to 9407. */
 export const DEMO_AGENT_PORTS: Readonly<Record<AgentId, number>> = {
   flight: 9401,
@@ -110,6 +176,9 @@ export const DEMO_AGENT_PORTS: Readonly<Record<AgentId, number>> = {
   'hotel-b': 9406,
   'hotel-c': 9407,
 }
+
+/** Port of the issuers' web, which hosts their lists of endorsements, in the demo. */
+export const DEMO_ISSUERS_WEB_PORT = 9409
 
 /** Base URL of an agent's A2A server. */
 export function agentBaseUrl(port: number): string {

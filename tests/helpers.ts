@@ -37,6 +37,7 @@ export const TEST_PORTS = {
   discovery: 8554,
   adk: 8555,
   anchor: 8556,
+  trust: 8557,
 } as const
 
 /**
