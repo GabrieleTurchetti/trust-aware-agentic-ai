@@ -1,8 +1,8 @@
 /**
  * Entry point of the `trust-aware-agentic-ai` library: did:ethr identities,
  * Verifiable Credentials, on-chain revocation and verification, signed Agent
- * Cards, discovery, the SSI challenge, the Web of Trust and on-chain task
- * anchors. Nothing here depends on an agent
+ * Cards, discovery, the SSI challenge, the Web of Trust, delegation chains
+ * and on-chain task anchors. Nothing here depends on an agent
  * framework: the integration with Google's ADK is the separate entry point
  * `trust-aware-agentic-ai/adk`.
  */
@@ -13,6 +13,7 @@ export * from './chain.js'
 export * from './challenge.js'
 export * from './constraints.js'
 export * from './credentials.js'
+export * from './delegation.js'
 export * from './discovery.js'
 export * from './endorsements.js'
 export * from './events.js'

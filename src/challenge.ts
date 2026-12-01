@@ -24,7 +24,7 @@
 import type { IIdentifier, W3CVerifiableCredential } from '@veramo/core-types'
 import { performance } from 'node:perf_hooks'
 import type { Actor } from './actor.js'
-import { createPresentation, randomNonce } from './credentials.js'
+import { createPresentation, jwtHash, randomNonce } from './credentials.js'
 import type { CheckResult } from './events.js'
 import { digestJson, fromBase64url, signJws, verifyJws } from './jws.js'
 import { REASON, verifyPresentation, type VerifyPresentationOptions } from './verification.js'
@@ -50,6 +50,11 @@ export interface SignedTaskRequest {
   type: 'task-request'
   /** Compact JWS of {@link TaskRequestClaims}. */
   request: string
+  /**
+   * The delegation chain the request is made under, root first, as compact
+   * JWTs; the claims name the last one in `authorization` (delegation.ts).
+   */
+  delegations?: string[]
 }
 
 /** What the server adds to its answer to a task request. */
@@ -77,6 +82,10 @@ export interface TaskRequestClaims {
   exp: number
   /** base64url SHA-256 of the JCS-canonicalized content of the request. */
   content: string
+  /** The task the request belongs to; a delegation bound to a task is valid only in it. */
+  taskId?: string
+  /** base64url SHA-256 of the last delegation of the chain the request is made under. */
+  authorization?: string
 }
 
 const isString = (value: unknown): value is string => typeof value === 'string' && value.length > 0
@@ -92,8 +101,13 @@ export function parseSsiMessage(value: unknown): SsiMessage | undefined {
       return isString(m.did) && isString(m.presentation) && isString(m.nonce)
         ? { type: 'challenge-response', did: m.did, presentation: m.presentation, nonce: m.nonce }
         : undefined
-    case 'task-request':
-      return isString(m.request) ? { type: 'task-request', request: m.request } : undefined
+    case 'task-request': {
+      if (!isString(m.request)) return undefined
+      if (m.delegations === undefined) return { type: 'task-request', request: m.request }
+      return Array.isArray(m.delegations) && m.delegations.every(isString)
+        ? { type: 'task-request', request: m.request, delegations: [...m.delegations] }
+        : undefined
+    }
     case 'task-response':
       return isString(m.did) && isString(m.nonce) ? { type: 'task-response', did: m.did, nonce: m.nonce } : undefined
     default:
@@ -250,15 +264,24 @@ export interface TaskRequestInput {
   content: unknown
   /** Validity of the signed request (default 120 s). */
   ttlSeconds?: number
+  /** The task the request belongs to. */
+  taskId?: string
+  /** The delegation chain the request is made under, root first: sent along, the last one named in the claims. */
+  delegations?: string[]
 }
 
-/** Signs a task request over the server's nonce with the client's controller key. */
+/**
+ * Signs a task request over the server's nonce with the client's controller
+ * key. With a delegation chain, the claims name its last link
+ * (`authorization`) and the chain travels with the request.
+ */
 export async function signTaskRequest(
   actor: Actor,
   identifier: IIdentifier,
   input: TaskRequestInput,
 ): Promise<SignedTaskRequest> {
   const iat = Math.floor(Date.now() / 1000)
+  const leaf = input.delegations?.at(-1)
   const claims: TaskRequestClaims = {
     iss: identifier.did,
     aud: input.audience,
@@ -267,9 +290,11 @@ export async function signTaskRequest(
     iat,
     exp: iat + (input.ttlSeconds ?? 120),
     content: digestJson(input.content),
+    ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+    ...(leaf !== undefined ? { authorization: jwtHash(leaf) } : {}),
   }
   const request = await signJws(actor, identifier, JSON.stringify(claims), { header: { typ: 'JWT' } })
-  return { type: 'task-request', request }
+  return { type: 'task-request', request, ...(input.delegations ? { delegations: [...input.delegations] } : {}) }
 }
 
 export interface VerifyTaskRequestOptions {

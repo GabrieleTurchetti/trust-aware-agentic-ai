@@ -42,6 +42,7 @@
 import type { DIDDocument } from '@veramo/core-types'
 import { performance } from 'node:perf_hooks'
 import type { Actor } from './actor.js'
+import type { Money } from './constraints.js'
 import { type Endorsement, type EndorsementListing, type EndorsementSource, verifyEndorsementSignature } from './endorsements.js'
 import { resolveDidDocument } from './identity.js'
 import { REASON, type StatusChecker, type TrustEvaluation, type TrustEvaluator } from './verification.js'
@@ -428,12 +429,6 @@ export class WebOfTrust {
 // ---------------------------------------------------------------------------
 // Thresholds by risk
 // ---------------------------------------------------------------------------
-
-export interface Money {
-  amount: number
-  /** ISO 4217 code, e.g. `EUR`. */
-  currency: string
-}
 
 /** The trust an agent needs, by the risk of the action. */
 export interface TrustThresholds {

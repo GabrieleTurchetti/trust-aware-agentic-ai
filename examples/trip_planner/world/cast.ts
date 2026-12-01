@@ -96,6 +96,18 @@ export const ACTORS: Readonly<Record<ActorId, ActorProfile>> = {
   ...ISSUERS,
 }
 
+/**
+ * What the AI Assistant knows about Alice without asking her: her name (the
+ * traveller of every booking), the currency she pays in, and her home city.
+ */
+export const ALICE_PROFILE = { name: 'Alice', currency: 'EUR', home: 'Rome' } as const
+
+/** Alice's request, as she types it. */
+export const ALICE_REQUEST = 'London, 12–14 December 2026: flight, hotel and a walking tour, €1,000 in all.'
+
+/** The day Alice asks: the scenario's "today", against which dates without a year are read. */
+export const REQUEST_DATE = '2026-12-01'
+
 export const AGENT_IDS = Object.keys(AGENTS) as AgentId[]
 export const ISSUER_IDS = Object.keys(ISSUERS) as IssuerId[]
 export const ACTOR_IDS = Object.keys(ACTORS) as ActorId[]

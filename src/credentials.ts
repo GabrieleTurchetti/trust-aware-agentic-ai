@@ -11,7 +11,7 @@ import type {
   VerifiablePresentation,
   W3CVerifiableCredential,
 } from '@veramo/core-types'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import type { Actor } from './actor.js'
 
 export const SKILL_CREDENTIAL_TYPE = 'SkillCredential'
@@ -58,6 +58,21 @@ export async function issueSkillCredential(
     },
     proofFormat: 'jwt',
   })
+}
+
+/** The compact JWT of a credential issued with the JWT proof format. */
+export function credentialJwt(credential: VerifiableCredential | string): string {
+  const jwt = typeof credential === 'string' ? credential : credential.proof?.jwt
+  if (typeof jwt !== 'string') throw new Error('the credential has no JWT proof')
+  return jwt
+}
+
+/**
+ * base64url SHA-256 of a JWT: how a credential is referred to in logs and
+ * decisions, and how a delegation names its parent.
+ */
+export function jwtHash(jwt: string): string {
+  return createHash('sha256').update(jwt, 'ascii').digest('base64url')
 }
 
 /** A fresh, unpredictable challenge for a presentation request. */

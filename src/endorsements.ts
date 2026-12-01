@@ -19,9 +19,8 @@
  */
 import type { CredentialStatusReference, VerifiableCredential } from '@veramo/core-types'
 import { decodeCredentialToObject, extractIssuer } from '@veramo/utils'
-import { createHash } from 'node:crypto'
 import type { Actor } from './actor.js'
-import { CREDENTIALS_CONTEXT } from './credentials.js'
+import { CREDENTIALS_CONTEXT, credentialJwt, jwtHash } from './credentials.js'
 import { resolveDidDocument } from './identity.js'
 import { fromBase64url } from './jws.js'
 
@@ -73,18 +72,6 @@ export async function issueEndorsement(endorser: Actor, input: EndorsementInput)
     },
     proofFormat: 'jwt',
   })
-}
-
-/** The compact JWT of a credential issued with the JWT proof format. */
-export function credentialJwt(credential: VerifiableCredential | string): string {
-  const jwt = typeof credential === 'string' ? credential : credential.proof?.jwt
-  if (typeof jwt !== 'string') throw new Error('the credential has no JWT proof')
-  return jwt
-}
-
-/** base64url SHA-256 of a JWT: how a credential is referred to in logs and decisions. */
-export function jwtHash(jwt: string): string {
-  return createHash('sha256').update(jwt, 'ascii').digest('base64url')
 }
 
 /** An endorsement read from its signed JWT. */
