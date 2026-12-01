@@ -24,7 +24,7 @@ import type {
 import { decodeCredentialToObject, decodePresentationToObject, extractIssuer } from '@veramo/utils'
 import { performance } from 'node:perf_hooks'
 import type { Actor } from './actor.js'
-import { SKILL_CREDENTIAL_TYPE } from './credentials.js'
+import { jwtHash, SKILL_CREDENTIAL_TYPE } from './credentials.js'
 import type { CheckResult } from './events.js'
 import { resolveDidDocument } from './identity.js'
 
@@ -310,7 +310,11 @@ export async function verifyPresentation(
     if (!check.ok) {
       return failure(check.reason, elapsed, { holder, ...check.details })
     }
-    verified.push({ vc: decodeCredentialToObject(credential), details: check.details ?? {} })
+    const jwt = typeof credential === 'string' ? credential : credential.proof?.jwt
+    verified.push({
+      vc: decodeCredentialToObject(credential),
+      details: { ...check.details, ...(typeof jwt === 'string' ? { credential: jwtHash(jwt) } : {}) },
+    })
   }
 
   const skillCredentials = verified.filter(({ vc }) => isSkillCredential(vc))

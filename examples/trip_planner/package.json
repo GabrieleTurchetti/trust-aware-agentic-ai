@@ -13,6 +13,8 @@
     "trip:chain": "npm run -s compile && tsx scenarios/chain.ts",
     "trip:setup": "npm run -s compile && tsx issuers/setup.ts",
     "trip:wallet": "tsx wallet/cli.ts",
+    "trip:run": "npm run -s compile && tsx scenarios/run.ts",
+    "trip:baseline": "npm run -s compile && tsx scenarios/baseline.ts",
     "test": "npm run -s compile && node --import tsx --test --test-concurrency=1 \"tests/**/*.test.ts\"",
     "typecheck": "tsc --noEmit"
   },
