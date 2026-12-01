@@ -1,0 +1,61 @@
+/**
+ * The deployment of the trip planner: where the local chain answers, which
+ * contracts the setup deployed on it, and where the actors keep their data.
+ *
+ * `npm run trip:chain` starts a Hardhat node that keeps running;
+ * `npm run trip:setup` deploys fresh contracts on it and writes
+ * `data/deployment.json`; every other command reads that file.
+ */
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import type { EthrNetwork } from 'trust-aware-agentic-ai'
+
+/** Root of this example. */
+export const EXAMPLE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+
+/** Where the setup writes the deployment and the actors' databases. */
+export const DEFAULT_DATA_DIR = path.join(EXAMPLE_ROOT, 'data')
+
+/**
+ * Port of the chain started by `npm run trip:chain`. The trip planner uses
+ * 8570 to 8579 for chains (8571 and up for its tests) and 9401 to 9499 for
+ * HTTP servers, apart from the other examples and the library tests.
+ */
+export const DEMO_CHAIN_PORT = 8570
+export const DEMO_RPC_URL = `http://127.0.0.1:${DEMO_CHAIN_PORT}`
+
+export type ContractName = 'registry' | 'statusList' | 'taskAnchor'
+
+export interface Deployment {
+  /** The did:ethr network: the chain and its ERC-1056 registry. */
+  network: EthrNetwork
+  contracts: Record<ContractName, string>
+  /** Gas used by each contract deployment, as a decimal string. */
+  deploymentGas: Record<ContractName, string>
+  /** Folder of the actors' databases. */
+  dataDir: string
+  createdAt: string
+}
+
+export function deploymentFile(dataDir: string): string {
+  return path.join(dataDir, 'deployment.json')
+}
+
+export function writeDeployment(deployment: Deployment): string {
+  mkdirSync(deployment.dataDir, { recursive: true })
+  const file = deploymentFile(deployment.dataDir)
+  writeFileSync(file, JSON.stringify(deployment, null, 2) + '\n')
+  return file
+}
+
+/** Reads the deployment written by `npm run trip:setup`, or explains how to create it. */
+export function readDeployment(dataDir: string = DEFAULT_DATA_DIR): Deployment {
+  const file = deploymentFile(dataDir)
+  if (!existsSync(file)) {
+    throw new Error(
+      `no deployment in ${file}: start the chain with "npm run trip:chain" in another terminal, then run "npm run trip:setup"`,
+    )
+  }
+  return JSON.parse(readFileSync(file, 'utf8')) as Deployment
+}

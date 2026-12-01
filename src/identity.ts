@@ -2,7 +2,8 @@
  * DID creation, DID document updates and resolution.
  */
 import type { DIDDocument, IIdentifier, IKey, IService } from '@veramo/core-types'
-import { computeAddress, getAddress } from 'ethers'
+import { KmsEthereumSigner } from '@veramo/did-provider-ethr'
+import { computeAddress, getAddress, type Signer } from 'ethers'
 import { type Actor, ethrProviderName } from './actor.js'
 
 /**
@@ -34,6 +35,15 @@ export function ethereumAddressOf(identifier: IIdentifier): string {
     throw new Error(`identifier ${identifier.did} is not controlled by a secp256k1 key`)
   }
   return computeAddress('0x' + key.publicKeyHex)
+}
+
+/**
+ * An ethers `Signer` for the identifier's controller key: transactions are
+ * signed inside the actor's key management system, and sent through the
+ * actor's own chain connection. The controller address pays for them.
+ */
+export function ethereumSigner(actor: Actor, identifier: IIdentifier): Signer {
+  return new KmsEthereumSigner(controllerKey(identifier), { agent: actor.agent }, actor.provider)
 }
 
 /**

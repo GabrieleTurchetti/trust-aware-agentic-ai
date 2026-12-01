@@ -3,7 +3,7 @@
  * funding. Examples and tests call {@link setupLocalChain} and `stop()`
  * themselves, so a single command is enough and no separate terminal is needed.
  */
-import { ContractFactory, JsonRpcProvider, parseEther, Wallet } from 'ethers'
+import { ContractFactory, type InterfaceAbi, JsonRpcProvider, parseEther, Wallet } from 'ethers'
 import { EthereumDIDRegistry } from 'ethr-did-registry'
 import { type ChildProcess, spawn } from 'node:child_process'
 import { existsSync, readFileSync } from 'node:fs'
@@ -47,7 +47,8 @@ export function createProvider(rpcUrl: string, chainId = HARDHAT_CHAIN_ID): Json
   return provider
 }
 
-async function rpcChainId(rpcUrl: string): Promise<number | undefined> {
+/** The chain id answered by the JSON-RPC server at `rpcUrl`, or `undefined` when nothing answers. */
+export async function chainIdAt(rpcUrl: string): Promise<number | undefined> {
   try {
     const response = await fetch(rpcUrl, {
       method: 'POST',
@@ -70,7 +71,7 @@ export async function startLocalChain(options: StartChainOptions = {}): Promise<
   const timeoutMs = options.timeoutMs ?? 60_000
   const rpcUrl = `http://127.0.0.1:${port}`
 
-  if ((await rpcChainId(rpcUrl)) !== undefined) {
+  if ((await chainIdAt(rpcUrl)) !== undefined) {
     throw new Error(`port ${port} is already in use: is another chain running?`)
   }
   const cli = path.join(PROJECT_ROOT, 'node_modules', 'hardhat', 'dist', 'src', 'cli.js')
@@ -103,7 +104,7 @@ export async function startLocalChain(options: StartChainOptions = {}): Promise<
       process.off('exit', killOnExit)
       throw new Error(`hardhat node exited during startup:\n${output.join('')}`)
     }
-    const chainId = await rpcChainId(rpcUrl)
+    const chainId = await chainIdAt(rpcUrl)
     if (chainId !== undefined) {
       return {
         rpcUrl,
@@ -114,7 +115,10 @@ export async function startLocalChain(options: StartChainOptions = {}): Promise<
           if (exited) return
           const finished = new Promise<void>((resolve) => child.once('exit', () => resolve()))
           child.kill('SIGTERM')
-          await Promise.race([finished, sleep(5000)])
+          // A pending timer would keep the process alive after the node exits: clear it.
+          let timer: NodeJS.Timeout | undefined
+          await Promise.race([finished, new Promise<void>((resolve) => (timer = setTimeout(resolve, 5000)))])
+          clearTimeout(timer)
           if (!exited) {
             child.kill('SIGKILL')
             await finished
@@ -144,21 +148,78 @@ export function readArtifact(contractName: string): { abi: unknown[]; bytecode: 
   return { abi: artifact.abi, bytecode: artifact.bytecode }
 }
 
-/** Deploys the ERC-1056 registry from the published `ethr-did-registry` package. */
-export async function deployDidRegistry(deployer: Wallet): Promise<string> {
-  const factory = new ContractFactory(EthereumDIDRegistry.abi, EthereumDIDRegistry.bytecode, deployer)
-  const contract = await factory.deploy()
-  await contract.waitForDeployment()
-  return contract.getAddress()
+/** A contract deployment: where it is and what it cost. */
+export interface DeploymentReceipt {
+  address: string
+  txHash: string
+  blockNumber: number
+  gasUsed: bigint
 }
 
-/** Deploys `contracts/StatusList.sol`. */
-export async function deployStatusList(deployer: Wallet): Promise<string> {
+/** Deploys a contract from its ABI and bytecode and waits for the transaction to be mined. */
+export async function deployContract(
+  deployer: Wallet,
+  abi: InterfaceAbi,
+  bytecode: string,
+  args: readonly unknown[] = [],
+): Promise<DeploymentReceipt> {
+  const factory = new ContractFactory(abi, bytecode, deployer)
+  const contract = await factory.deploy(...args)
+  const receipt = await contract.deploymentTransaction()!.wait()
+  if (!receipt) throw new Error('the deployment transaction was not mined')
+  return {
+    address: await contract.getAddress(),
+    txHash: receipt.hash,
+    blockNumber: receipt.blockNumber,
+    gasUsed: receipt.gasUsed,
+  }
+}
+
+/** Deploys the ERC-1056 registry from the published `ethr-did-registry` package. */
+export async function deployDidRegistry(deployer: Wallet): Promise<string> {
+  return (await deployContract(deployer, EthereumDIDRegistry.abi, EthereumDIDRegistry.bytecode)).address
+}
+
+/** Deploys `contracts/StatusList.sol`, bound to the ERC-1056 registry at `registry`. */
+export async function deployStatusList(deployer: Wallet, registry: string): Promise<string> {
   const { abi, bytecode } = readArtifact('StatusList')
-  const factory = new ContractFactory(abi as never, bytecode, deployer)
-  const contract = await factory.deploy()
-  await contract.waitForDeployment()
-  return contract.getAddress()
+  return (await deployContract(deployer, abi as InterfaceAbi, bytecode, [registry])).address
+}
+
+/** Deploys `contracts/TaskAnchor.sol`, bound to the ERC-1056 registry at `registry`. */
+export async function deployTaskAnchor(deployer: Wallet, registry: string): Promise<string> {
+  const { abi, bytecode } = readArtifact('TaskAnchor')
+  return (await deployContract(deployer, abi as InterfaceAbi, bytecode, [registry])).address
+}
+
+/** The three contracts of the trust layer. */
+export interface TrustContracts {
+  /** ERC-1056 registry address. */
+  registry: string
+  /** StatusList contract address. */
+  statusList: string
+  /** TaskAnchor contract address. */
+  taskAnchor: string
+  /** One receipt per deployment, e.g. for gas measurements. */
+  deployments: Record<'registry' | 'statusList' | 'taskAnchor', DeploymentReceipt>
+}
+
+/**
+ * Deploys the ERC-1056 registry, then the StatusList and TaskAnchor contracts
+ * bound to it, from `deployer`.
+ */
+export async function deployTrustContracts(deployer: Wallet): Promise<TrustContracts> {
+  const registry = await deployContract(deployer, EthereumDIDRegistry.abi, EthereumDIDRegistry.bytecode)
+  const statusListArtifact = readArtifact('StatusList')
+  const taskAnchorArtifact = readArtifact('TaskAnchor')
+  const statusList = await deployContract(deployer, statusListArtifact.abi as InterfaceAbi, statusListArtifact.bytecode, [registry.address])
+  const taskAnchor = await deployContract(deployer, taskAnchorArtifact.abi as InterfaceAbi, taskAnchorArtifact.bytecode, [registry.address])
+  return {
+    registry: registry.address,
+    statusList: statusList.address,
+    taskAnchor: taskAnchor.address,
+    deployments: { registry, statusList, taskAnchor },
+  }
 }
 
 /** Sends ETH from the deployer to an actor's address so it can pay for its own transactions. */
@@ -168,31 +229,25 @@ export async function fundAddress(deployer: Wallet, address: string, amountEth =
   return tx.hash
 }
 
-export interface ChainSetup {
+export interface ChainSetup extends TrustContracts {
   chain: LocalChain
   deployer: Wallet
-  /** ERC-1056 registry address. */
-  registry: string
-  /** StatusList contract address. */
-  statusList: string
   /** Convenience: the network configuration actors need for did:ethr. */
   network: { name: string; chainId: number; rpcUrl: string; registry: string }
   stop(): Promise<void>
 }
 
-/** Starts the chain and deploys both contracts with Hardhat account #0. */
+/** Starts the chain and deploys the three contracts with Hardhat account #0. */
 export async function setupLocalChain(options: StartChainOptions = {}): Promise<ChainSetup> {
   const chain = await startLocalChain(options)
   try {
     const deployer = hardhatWallet(chain.rpcUrl)
-    const registry = await deployDidRegistry(deployer)
-    const statusList = await deployStatusList(deployer)
+    const contracts = await deployTrustContracts(deployer)
     return {
       chain,
       deployer,
-      registry,
-      statusList,
-      network: { name: NETWORK_NAME, chainId: chain.chainId, rpcUrl: chain.rpcUrl, registry },
+      ...contracts,
+      network: { name: NETWORK_NAME, chainId: chain.chainId, rpcUrl: chain.rpcUrl, registry: contracts.registry },
       async stop() {
         deployer.provider?.destroy()
         await chain.stop()
