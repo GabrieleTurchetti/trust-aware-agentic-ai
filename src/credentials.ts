@@ -2,7 +2,7 @@
  * Issuing credentials and building presentations.
  *
  * Credentials and presentations use the JWT proof format (`application/vc+jwt`
- * in the Agent Card of the end-to-end example), signed with ES256K by the
+ * in the `credentialFormats` of the Agent Card), signed with ES256K by the
  * secp256k1 key that controls the signer's did:ethr.
  */
 import type {
@@ -27,7 +27,7 @@ export interface SkillCredentialInput {
   subject: string
   /** Skill id, e.g. `flight-booking`. */
   skill: string
-  /** Free-text licence information, as in the end-to-end example. */
+  /** Free-text licence information, e.g. a licence number. */
   licence?: string
   issuanceDate?: Date
   /** Defaults to one year after the issuance date. */

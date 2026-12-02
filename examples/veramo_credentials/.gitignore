@@ -1,4 +1,0 @@
-data/
-events/*.jsonl
-*.sqlite
-*.sqlite-journal
