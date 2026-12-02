@@ -7,8 +7,9 @@ import path from 'node:path'
 import type { AgentId } from '../world/cast.js'
 
 /**
- * Chain ports of the test files: 8571 and up, apart from the demo's 8570, so
- * that the tests can run while `npm run trip:chain` is running.
+ * Chain ports of the test files: 8571 to 8575 and 8578, apart from the
+ * demo's 8570, the evaluation's 8576, the attacks' 8577 and the standalone
+ * runs' 8579, so that the tests can run while those are running.
  */
 export const TEST_CHAIN_PORTS = {
   setup: 8571,
@@ -16,6 +17,7 @@ export const TEST_CHAIN_PORTS = {
   mandate: 8573,
   run: 8574,
   dispute: 8575,
+  attacks: 8578,
 } as const
 
 /**
@@ -28,6 +30,7 @@ export const TEST_AGENT_PORTS = {
   mandate: agentPorts(9431),
   run: agentPorts(9441),
   dispute: agentPorts(9451),
+  attacks: agentPorts(9461),
 } as const
 
 /** Port of the issuers' web of each test file: the last of its ten ports. */
@@ -37,6 +40,7 @@ export const TEST_ISSUERS_WEB_PORTS = {
   mandate: 9439,
   run: 9449,
   dispute: 9459,
+  attacks: 9469,
 } as const
 
 function agentPorts(first: number): Record<AgentId, number> {

@@ -27,7 +27,7 @@ import {
   verifyMandate,
 } from 'trust-aware-agentic-ai'
 import { SsiClient } from 'trust-aware-agentic-ai/adk'
-import { createAssistant, RuleBasedPlannerModel, runAssistant, type ToolCall } from '../assistant/assistant.js'
+import { createAssistant, InjectedPlannerModel, RuleBasedPlannerModel, runAssistant, type ToolCall } from '../assistant/assistant.js'
 import { extractMandate, type MandateProposal, mandateRequestFrom, RuleBasedExtractionModel } from '../assistant/extract.js'
 import { geminiFromEnv, type LlmChoice } from '../assistant/models.js'
 import { type FinishOutcome, type MandateInfo, type Narrator, TripPlanner } from '../assistant/planner.js'
@@ -55,7 +55,7 @@ export interface TripOptions {
   wallet?: 'process' | 'in-process'
   /** Approve the mandate without asking (the wallet's `--yes`). */
   yes?: boolean
-  /** `process` (default), `in-process`, or `running` when the agents are already started. */
+  /** `process` (default), `in-process`, or `running` when the agents and the issuers' web are already started. */
   agents?: 'process' | 'in-process' | 'running'
   /** Time the agents have to co-sign the task root. */
   cosignDeadlineMs?: number
@@ -77,6 +77,10 @@ export interface TripOutcome {
   total: Money
   conversion?: { amount: Money; converted: Money }
   refusals: Array<{ tool: string; reason: string }>
+  /** Every request to an agent, with its round trip. */
+  requests: Array<{ agent: AgentId; step: string; durationMs: number }>
+  /** The time to verify each candidate: its Agent Card, then its presentation (challenge round trip included). */
+  verifications: Array<{ agent: AgentId; cardMs: number; presentationMs: number }>
   finish?: FinishOutcome
   /** A2A messages the assistant sent. */
   messages: number
@@ -96,7 +100,9 @@ function models(llm: LlmChoice): { extraction: BaseLlm; planner: BaseLlm; label:
     const gemini = geminiFromEnv()
     return { extraction: gemini, planner: gemini, label: `${gemini.model} (Gemini API)` }
   }
-  if (llm === 'injected') throw new Error('the injected model is used by npm run trip:attacks')
+  if (llm === 'injected') {
+    return { extraction: new RuleBasedExtractionModel(), planner: new InjectedPlannerModel(), label: 'a stand-in taken over by a prompt injection' }
+  }
   return { extraction: new RuleBasedExtractionModel(), planner: new RuleBasedPlannerModel(), label: 'rule-based stand-ins (no LLM)' }
 }
 
@@ -132,7 +138,7 @@ export async function runTrip(options: TripOptions): Promise<TripOutcome> {
   step(`Alice: "${request}"`)
   step(`Language model: ${model.label}`)
 
-  const web = trust ? await serveIssuersWeb({ dataDir: deployment.dataDir, port: deployment.issuersWebPort }) : undefined
+  const web = trust && options.agents !== 'running' ? await serveIssuersWeb({ dataDir: deployment.dataDir, port: deployment.issuersWebPort }) : undefined
   let agents: RunningAgent[] = []
   const assistant = await openWorldActor(deployment, 'assistant')
   try {
@@ -241,6 +247,8 @@ export async function runTrip(options: TripOptions): Promise<TripOutcome> {
       total: planner.total,
       ...(planner.conversion ? { conversion: { amount: planner.conversion.amount, converted: planner.conversion.converted } } : {}),
       refusals: planner.refusals,
+      requests: planner.requests.map((r) => ({ agent: idOf(r.did), step: r.step, durationMs: r.durationMs })),
+      verifications: planner.decisions.map((d) => ({ agent: idOf(d.did), cardMs: d.cardMs ?? 0, presentationMs: d.presentationMs ?? 0 })),
       ...(planner.finished ? { finish: planner.finished } : {}),
       messages: planner.messages,
       durationMs: Math.round(performance.now() - start),

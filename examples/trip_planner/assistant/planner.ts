@@ -108,6 +108,9 @@ export interface Decision {
   paths?: TrustPath[]
   /** Leaf hash of the decision in the task log. */
   leaf?: string
+  /** Time to verify the Agent Card, and the presentation (challenge round trip included). */
+  cardMs?: number
+  presentationMs?: number
 }
 
 export interface OfferEntry {
@@ -151,6 +154,8 @@ export class TripPlanner {
   readonly bookings: Booking[] = []
   readonly delegations: IssuedDelegation[] = []
   readonly refusals: Array<{ tool: string; reason: string }> = []
+  /** Every request to an agent, with its round trip. */
+  readonly requests: Array<{ did: string; step: string; durationMs: number }> = []
   conversion?: ConversionAnswer
   finished?: FinishOutcome
   /** A2A messages sent by the assistant. */
@@ -254,6 +259,7 @@ export class TripPlanner {
   /** Records and narrates the decision on one candidate. */
   private async decide(agent: VerifiedAgent, skill: Skill, threshold: number): Promise<void> {
     const presentation = agent.checks.find((c: ClientCheck) => c.check === 'presentation')?.result
+    const cardCheck = agent.checks.find((c: ClientCheck) => c.check === 'Agent Card')?.result
     const details = presentation?.details ?? {}
     const decision: Decision = {
       did: agent.did,
@@ -266,6 +272,8 @@ export class TripPlanner {
       ...(this.options.trust ? { threshold } : {}),
       ...(typeof details.issuer === 'string' ? { issuer: details.issuer } : {}),
       ...(Array.isArray(details.paths) ? { paths: details.paths as TrustPath[] } : {}),
+      ...(cardCheck ? { cardMs: cardCheck.durationMs } : {}),
+      ...(presentation ? { presentationMs: presentation.durationMs } : {}),
     }
     if (!this.options.trust) {
       this.step(`  ${agent.name}: not verified (trust layer off)`)
@@ -324,6 +332,7 @@ export class TripPlanner {
     }
     const result = await this.options.client.send(agent, { data: input.data, taskId: this.options.taskId, step: input.step, ...(input.delegations ? { delegations: input.delegations } : {}) })
     this.messages += 1
+    this.requests.push({ did: agent.did, step: input.step, durationMs: result.durationMs })
     if (result.error) return { error: result.error.replace(/^.*ssi-trust: /, '') }
     if (this.options.trust && !result.response?.ok) return { error: `unverified response: ${result.response?.reason ?? 'none'}` }
     return { answer: jsonObjectOf(result.parts), ...(result.leaves ? { leaf: leafHash(result.leaves.response) } : {}) }

@@ -17,6 +17,8 @@
     "trip:baseline": "npm run -s compile && tsx scenarios/baseline.ts",
     "trip:dispute": "npm run -s compile && tsx scenarios/dispute.ts",
     "trip:arbiter": "tsx arbiter/cli.ts",
+    "trip:attacks": "npm run -s compile && tsx scenarios/attacks.ts",
+    "trip:eval": "npm run -s compile && tsx scenarios/eval.ts",
     "test": "npm run -s compile && node --import tsx --test --test-concurrency=1 \"tests/**/*.test.ts\"",
     "typecheck": "tsc --noEmit"
   },
