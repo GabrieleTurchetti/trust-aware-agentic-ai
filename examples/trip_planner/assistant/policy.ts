@@ -7,7 +7,10 @@
  */
 import {
   type Actor,
+  type BehaviourSource,
   createStatusChecker,
+  DISPUTE_RULING_CREDENTIAL_TYPE,
+  rulingsBehaviourSource,
   DidServiceEndorsementSource,
   type EndorsementSource,
   type TrustAnchor,
@@ -34,6 +37,22 @@ export function assistantTrustPolicy(dids: Record<ActorId, string>, endorsements
  */
 export function assistantWebOfTrust(assistant: Actor, deployment: Pick<Deployment, 'dids' | 'network'>): WebOfTrust {
   return new WebOfTrust(assistant, assistantTrustPolicy(deployment.dids, new DidServiceEndorsementSource(assistant)), {
+    statusChecker: createStatusChecker({ provider: assistant.provider, chainId: deployment.network.chainId }),
+  })
+}
+
+/**
+ * The AI Assistant's view of the agents' behaviour: the rulings it holds in
+ * its own data store, signed by the arbiter it trusts. Each ruling upheld
+ * against an agent in the last 365 days halves its score.
+ */
+export function assistantBehaviour(assistant: Actor, deployment: Pick<Deployment, 'dids' | 'network'>): BehaviourSource {
+  return rulingsBehaviourSource(assistant, {
+    rulings: async () =>
+      (await assistant.agent.dataStoreORMGetVerifiableCredentials())
+        .map((entry) => entry.verifiableCredential)
+        .filter((vc) => [vc.type].flat().includes(DISPUTE_RULING_CREDENTIAL_TYPE)),
+    arbiters: [deployment.dids.arbiter],
     statusChecker: createStatusChecker({ provider: assistant.provider, chainId: deployment.network.chainId }),
   })
 }

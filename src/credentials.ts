@@ -12,6 +12,7 @@ import type {
   W3CVerifiableCredential,
 } from '@veramo/core-types'
 import { createHash, randomBytes } from 'node:crypto'
+import { decodeCredentialToObject } from '@veramo/utils'
 import type { Actor } from './actor.js'
 
 export const SKILL_CREDENTIAL_TYPE = 'SkillCredential'
@@ -58,6 +59,11 @@ export async function issueSkillCredential(
     },
     proofFormat: 'jwt',
   })
+}
+
+/** A credential read from its compact JWT (not verified), e.g. to keep it in a data store. */
+export function credentialFromJwt(jwt: string): VerifiableCredential {
+  return decodeCredentialToObject(jwt)
 }
 
 /** The compact JWT of a credential issued with the JWT proof format. */

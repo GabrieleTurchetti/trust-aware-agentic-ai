@@ -116,6 +116,10 @@ export const REASON = {
   cosignRefused: 'co-signature refused',
   cosignMissing: 'no co-signature before the deadline',
   cosignInvalid: 'invalid co-signature',
+  // Evidence of a dispute (evidence.ts)
+  evidenceVerified: 'evidence verified',
+  evidenceInvalid: 'invalid evidence',
+  notAnchored: 'task not anchored',
 } as const
 
 export type Reason = (typeof REASON)[keyof typeof REASON]

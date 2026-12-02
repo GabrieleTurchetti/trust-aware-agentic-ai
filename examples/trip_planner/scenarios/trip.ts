@@ -31,7 +31,7 @@ import { createAssistant, RuleBasedPlannerModel, runAssistant, type ToolCall } f
 import { extractMandate, type MandateProposal, mandateRequestFrom, RuleBasedExtractionModel } from '../assistant/extract.js'
 import { geminiFromEnv, type LlmChoice } from '../assistant/models.js'
 import { type FinishOutcome, type MandateInfo, type Narrator, TripPlanner } from '../assistant/planner.js'
-import { assistantWebOfTrust } from '../assistant/policy.js'
+import { assistantBehaviour, assistantWebOfTrust } from '../assistant/policy.js'
 import { launchAgents, stopAgents } from '../agents/launcher.js'
 import type { RunningAgent } from '../agents/server.js'
 import { serveIssuersWeb } from '../issuers/web.js'
@@ -208,7 +208,7 @@ export async function runTrip(options: TripOptions): Promise<TripOutcome> {
       mandate,
       taskId,
       narrator,
-      ...(trust ? { web: assistantWebOfTrust(assistant.actor, deployment) } : {}),
+      ...(trust ? { web: assistantWebOfTrust(assistant.actor, deployment), behaviour: assistantBehaviour(assistant.actor, deployment) } : {}),
       ...(options.cosignDeadlineMs !== undefined ? { cosignDeadlineMs: options.cosignDeadlineMs } : {}),
     })
     const agent = createAssistant(planner, model.planner)

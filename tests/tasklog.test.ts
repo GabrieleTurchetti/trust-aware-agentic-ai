@@ -9,12 +9,14 @@ import { after, before, describe, it } from 'node:test'
 import {
   anchorTask,
   answerCosignRequest,
+  buildEvidence,
   type ChainSetup,
   collectCosignatures,
   type CosignTarget,
   conversationTree,
   ethereumAddressOf,
   fundAddress,
+  issueDisputeRuling,
   isSalt,
   leafHash,
   type LogEntry,
@@ -30,8 +32,10 @@ import {
   REASON,
   recordEntry,
   revertReason,
+  rulingsBehaviourSource,
   saltedHash,
   setupLocalChain,
+  signCosignature,
   signReceipt,
   signRecord,
   signSubtreeRoot,
@@ -39,6 +43,7 @@ import {
   TaskLog,
   taskTree,
   verifyCosignature,
+  verifyEvidence,
   verifyInclusion,
   verifyNestedInclusion,
   verifyReceipt,
@@ -48,7 +53,7 @@ import {
 } from 'trust-aware-agentic-ai'
 import { closeActors, createActors, TEST_PORTS, type TestActor, tempDir } from './helpers.js'
 
-const NAMES = ['assistant', 'hotel', 'tours', 'silent'] as const
+const NAMES = ['assistant', 'hotel', 'tours', 'silent', 'arbiter'] as const
 type Name = (typeof NAMES)[number]
 
 describe('salted payload hashes', () => {
@@ -300,5 +305,83 @@ describe('the signed task log on a local chain', { timeout: 180_000 }, () => {
     // A task is anchored once.
     const again = await anchorTask(a.assistant.actor, a.assistant.id, location, { taskId, root: leafHash('another'), size: 1, outcomes: [] }).catch((e: unknown) => e)
     assert.equal(revertReason(again), 'AlreadyAnchored')
+  })
+
+  describe('evidence and rulings', () => {
+    const location = () => ({ chainId: setup!.network.chainId, address: setup!.taskAnchor })
+    const evidence = () =>
+      buildEvidence(a.assistant.actor, logs.assistant, { taskId, coordinator: did('assistant'), server: did('hotel'), leaf: leafHash(confirmationLeaf), anchor: location() })
+    /** The arbiter checks a bundle against the chain. */
+    const check = (bundle: unknown) => verifyEvidence(a.arbiter.actor, bundle, { anchor: location() })
+
+    it("builds the evidence of the hotel's confirmation, and the arbiter verifies it against the chain", async () => {
+      const bundle = await evidence()
+      const verified = await check(JSON.parse(JSON.stringify(bundle)))
+      assert.equal(verified.ok, true, JSON.stringify(verified.checks))
+      assert.equal(verified.reason, REASON.evidenceVerified)
+      assert.deepEqual(verified.checks.map((c) => c.check), [
+        'bundle',
+        'anchor',
+        'signer document',
+        'signed message',
+        'payload',
+        'subtree root',
+        'inclusion proof',
+        'co-signature',
+      ])
+      assert.equal(verified.claims?.iss, did('hotel'))
+      assert.deepEqual(verified.payload, confirmation)
+      assert.deepEqual(verified.revealed, {
+        payloads: 1,
+        hashes: bundle.proof.inner.path.length + bundle.proof.outer.path.length,
+        conversationLeaves: bundle.proof.inner.size,
+        taskLeaves: bundle.proof.outer.size,
+      })
+    })
+
+    it('refuses evidence that was tampered with, whatever part', async () => {
+      const bundle = await evidence()
+      const otherRoot = await signCosignature(a.hotel.actor, a.hotel.id, { taskId, root: leafHash('another root'), size: bundle.proof.outer.size })
+      const cases: Array<[string, unknown, string]> = [
+        ['a higher price', { ...bundle, payload: { ...confirmation, price: { amount: 520, currency: 'EUR' } } }, REASON.evidenceInvalid],
+        ['another salt', { ...bundle, salt: newSalt() }, REASON.evidenceInvalid],
+        ['another payload revealed', { ...bundle, quote: { offer: 'hotel-1' } }, REASON.evidenceInvalid],
+        ["another identity's anchor", { ...bundle, anchoredBy: did('hotel') }, REASON.notAnchored],
+        ['a forged document', { ...bundle, signerDocument: { ...bundle.signerDocument, verificationMethod: [] } }, REASON.evidenceInvalid],
+        ['a co-signature of another root', { ...bundle, cosignature: otherRoot }, REASON.cosignInvalid],
+        ['another subtree root', { ...bundle, proof: { ...bundle.proof, subtreeRoot: logs.assistant.subtreeRoot(taskId, did('tours'), did('assistant'))!.record } }, REASON.evidenceInvalid],
+        ['a shortened proof', { ...bundle, proof: { ...bundle.proof, outer: { ...bundle.proof.outer, path: bundle.proof.outer.path.slice(1) } } }, REASON.proofInvalid],
+        ['not a bundle', { type: 'note' }, REASON.evidenceInvalid],
+      ]
+      for (const [what, tampered, reason] of cases) assert.equal((await check(tampered)).reason, reason, what)
+    })
+
+    it('counts only the rulings upheld against an agent by a trusted arbiter, in the window', async () => {
+      const rule = (arbiter: 'arbiter' | 'silent', subject: string, outcome: 'upheld' | 'dismissed', issuanceDate?: Date) =>
+        issueDisputeRuling(a[arbiter].actor, {
+          issuer: did(arbiter),
+          subject,
+          claimant: did('assistant'),
+          taskId,
+          outcome,
+          evidence: leafHash(confirmationLeaf),
+          summary: 'charged €520 for a stay confirmed at €390',
+          ...(issuanceDate ? { issuanceDate } : {}),
+        })
+      const rulings = [
+        await rule('arbiter', did('hotel'), 'upheld'),
+        await rule('arbiter', did('hotel'), 'dismissed'),
+        await rule('silent', did('hotel'), 'upheld'),
+        await rule('arbiter', did('hotel'), 'upheld', new Date(Date.now() - 400 * 24 * 3600 * 1000)),
+        await rule('arbiter', did('tours'), 'upheld'),
+      ]
+      const source = rulingsBehaviourSource(a.assistant.actor, { rulings: async () => rulings, arbiters: [did('arbiter')] })
+      const hotel = await source(did('hotel'))
+      assert.equal(hotel.factor, 0.5)
+      assert.equal(hotel.rulings.length, 2, 'the old one is held, but out of the window')
+      const twice = rulingsBehaviourSource(a.assistant.actor, { rulings: async () => [rulings[0]!, await rule('arbiter', did('hotel'), 'upheld')], arbiters: [did('arbiter')] })
+      assert.equal((await twice(did('hotel'))).factor, 0.25)
+      assert.equal((await source(did('silent'))).factor, 1)
+    })
   })
 })

@@ -15,6 +15,8 @@
     "trip:wallet": "tsx wallet/cli.ts",
     "trip:run": "npm run -s compile && tsx scenarios/run.ts",
     "trip:baseline": "npm run -s compile && tsx scenarios/baseline.ts",
+    "trip:dispute": "npm run -s compile && tsx scenarios/dispute.ts",
+    "trip:arbiter": "tsx arbiter/cli.ts",
     "test": "npm run -s compile && node --import tsx --test --test-concurrency=1 \"tests/**/*.test.ts\"",
     "typecheck": "tsc --noEmit"
   },

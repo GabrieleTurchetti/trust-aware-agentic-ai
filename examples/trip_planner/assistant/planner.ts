@@ -30,6 +30,7 @@ import {
 } from 'trust-aware-agentic-ai/adk'
 import {
   anchorTask,
+  type BehaviourSource,
   type ConstraintSet,
   collectCosignatures,
   crawlRegistry,
@@ -84,6 +85,8 @@ export interface PlannerOptions {
   narrator: Narrator
   /** The assistant's Web of Trust; required with the trust layer. */
   web?: WebOfTrust
+  /** What the assistant knows of the agents' behaviour: the rulings against them. */
+  behaviour?: BehaviourSource
   /** Time the agents have to co-sign the task root (default 5 s). */
   cosignDeadlineMs?: number
 }
@@ -232,7 +235,11 @@ export class TripPlanner {
       const key = `${skill} ${did}`
       let agent = this.agents.get(key)
       if (!agent) {
-        const policy: AgentPolicy = { skill, ...(this.options.trust && this.options.web ? { evaluator: trustEvaluator(this.options.web, { threshold }) } : {}) }
+        const evaluator =
+          this.options.trust && this.options.web
+            ? trustEvaluator(this.options.web, { threshold, ...(this.options.behaviour ? { behaviour: this.options.behaviour } : {}) })
+            : undefined
+        const policy: AgentPolicy = { skill, ...(evaluator ? { evaluator } : {}) }
         agent = await this.options.client.verifyAgent({ did, name: this.name(did) }, policy)
         if (this.options.trust) this.messages += 1
         this.agents.set(key, agent)
@@ -291,7 +298,12 @@ export class TripPlanner {
       this.step(`  ${agent.name}: card ✓, presentation: ${agent.reason}${issuer ? ` (${issuer})` : ''} → ${outcome}`)
     } else {
       const paths = (decision.paths ?? []).map((p) => describeTrustPath(p, (did) => this.name(did)))
-      const how = details.anchor ? 'anchor' : paths.length > 0 ? paths.join('; ') : 'no path from an anchor'
+      const rulings = Array.isArray(details.rulings) ? details.rulings.length : 0
+      const behaviour =
+        typeof details.behaviourFactor === 'number' && details.behaviourFactor < 1
+          ? `; issuer score ${String(details.issuerScore)} × behaviour ${details.behaviourFactor} (${rulings} ruling${rulings === 1 ? '' : 's'} upheld against it)`
+          : ''
+      const how = `${details.anchor ? 'anchor' : paths.length > 0 ? paths.join('; ') : 'no path from an anchor'}${behaviour}`
       const compare = agent.accepted ? '≥' : '<'
       this.step(`  ${agent.name}: card ✓, presentation ✓, ${issuer}; score ${decision.score} [${how}] ${compare} ${threshold} → ${outcome}${agent.accepted ? '' : ` (${agent.reason})`}`)
     }

@@ -15,6 +15,7 @@ export const TEST_CHAIN_PORTS = {
   trust: 8572,
   mandate: 8573,
   run: 8574,
+  dispute: 8575,
 } as const
 
 /**
@@ -26,6 +27,7 @@ export const TEST_AGENT_PORTS = {
   trust: agentPorts(9421),
   mandate: agentPorts(9431),
   run: agentPorts(9441),
+  dispute: agentPorts(9451),
 } as const
 
 /** Port of the issuers' web of each test file: the last of its ten ports. */
@@ -34,6 +36,7 @@ export const TEST_ISSUERS_WEB_PORTS = {
   trust: 9429,
   mandate: 9439,
   run: 9449,
+  dispute: 9459,
 } as const
 
 function agentPorts(first: number): Record<AgentId, number> {
