@@ -287,7 +287,7 @@ describe('the signed task log on a local chain', { timeout: 180_000 }, () => {
 
     const location = { chainId: setup!.network.chainId, address: setup!.taskAnchor }
     const anchored = await anchorTask(a.assistant.actor, a.assistant.id, location, { taskId, root: tree.root, size: tree.size, outcomes, log: logs.assistant })
-    const onChain = await readTaskAnchor(a.assistant.actor.provider, location, taskId)
+    const onChain = await readTaskAnchor(a.assistant.actor.provider, location, { identity: did('assistant'), taskId })
     assert.equal(onChain?.root, tree.root)
     assert.equal(onChain?.blockNumber, anchored.transaction.blockNumber)
     const record = await verifyRecord(a.assistant.actor, anchored.record, { kind: 'anchor-record', signer: did('assistant') })

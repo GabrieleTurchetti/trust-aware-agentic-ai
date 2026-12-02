@@ -502,7 +502,7 @@ describe('ADK agents with the SSI extension', { timeout: 120_000 }, () => {
       assert.deepEqual(outcomes.map((o) => [o.status, o.reason]), [['signed', REASON.cosigned]])
       const location = { chainId: setup!.network.chainId, address: setup!.taskAnchor }
       await anchorTask(booking.actor, booking.id, location, { taskId, root: tree.root, size: tree.size, outcomes, log: logged.taskLog })
-      assert.equal((await readTaskAnchor(booking.actor.provider, location, taskId))?.root, tree.root)
+      assert.equal((await readTaskAnchor(booking.actor.provider, location, { identity: booking.id.did, taskId }))?.root, tree.root)
       const proof = proveNested(logged.taskLog, taskId, booking.id.did, airline.id.did, leafHash(confirmation))
       assert.equal(verifyNestedInclusion(leafHash(confirmation), proof, tree.root), true)
     })

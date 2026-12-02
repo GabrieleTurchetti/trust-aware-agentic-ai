@@ -10,7 +10,7 @@
  * Task ids and roots are 32-byte values written as `0x` + 64 hex digits.
  */
 import type { IIdentifier } from '@veramo/core-types'
-import { Contract, hexlify, Interface, isHexString, type Provider, type Signer, ZeroHash } from 'ethers'
+import { Contract, getAddress, hexlify, Interface, isAddress, isHexString, type Provider, type Signer, ZeroHash } from 'ethers'
 import { randomBytes } from 'node:crypto'
 import type { Actor } from './actor.js'
 import { didEthrAddress, ethereumAddressOf, ethereumSigner } from './identity.js'
@@ -20,10 +20,10 @@ import { STATUS_LIST_ABI } from './status.js'
 export const TASK_ANCHOR_ABI = [
   'function registry() view returns (address)',
   'function anchor(bytes32 taskId, bytes32 root, address identity)',
-  'function getAnchor(bytes32 taskId) view returns (bytes32 root, address identity, uint64 blockNumber, uint64 timestamp)',
+  'function getAnchor(address identity, bytes32 taskId) view returns (bytes32 root, uint64 blockNumber, uint64 timestamp)',
   'event TaskAnchored(bytes32 indexed taskId, bytes32 root, address indexed identity, address owner)',
   'error NotIdentityOwner(address identity, address caller)',
-  'error AlreadyAnchored(bytes32 taskId)',
+  'error AlreadyAnchored(address identity, bytes32 taskId)',
   'error EmptyRoot()',
 ]
 
@@ -119,15 +119,22 @@ export interface TaskAnchorRecord {
   timestamp: number
 }
 
-/** The anchor of `taskId`, read from the chain; `undefined` when the task was never anchored. */
+/**
+ * The anchor an identity wrote for a task, read from the chain; `undefined`
+ * when it wrote none. `identity` is an Ethereum address or a did:ethr: a
+ * verifier reads the anchor of the identity it expects (the coordinator of
+ * the task), so nobody else's anchor can pass for it.
+ */
 export async function readTaskAnchor(
   provider: Provider,
   location: TaskAnchorLocation,
-  taskId: string,
+  input: { identity: string; taskId: string },
 ): Promise<TaskAnchorRecord | undefined> {
-  const id = requireBytes32('taskId', taskId)
+  const id = requireBytes32('taskId', input.taskId)
+  const identity = input.identity.startsWith('did:') ? didEthrAddress(input.identity) : isAddress(input.identity) ? getAddress(input.identity) : undefined
+  if (!identity) throw new Error(`not an Ethereum address or a did:ethr: ${input.identity}`)
   const contract = new Contract(location.address, TASK_ANCHOR_ABI, provider)
-  const [root, identity, blockNumber, timestamp] = (await contract.getAnchor!(id)) as [string, string, bigint, bigint]
+  const [root, blockNumber, timestamp] = (await contract.getAnchor!(identity, id)) as [string, bigint, bigint]
   if (root === ZeroHash) return undefined
   return { taskId: id, root, identity, blockNumber: Number(blockNumber), timestamp: Number(timestamp) }
 }

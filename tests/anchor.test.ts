@@ -69,7 +69,7 @@ describe('task anchors on a local chain', { timeout: 120_000 }, () => {
     assert.equal(tx.identity, ethereumAddressOf(coordinator.id))
     assert.ok(tx.gasUsed > 0n)
 
-    const record = await readTaskAnchor(coordinator.actor.provider, location, taskId)
+    const record = await readTaskAnchor(coordinator.actor.provider, location, { identity: coordinator.id.did, taskId })
     assert.ok(record)
     assert.equal(record.root, root)
     assert.equal(record.identity, ethereumAddressOf(coordinator.id))
@@ -84,7 +84,7 @@ describe('task anchors on a local chain', { timeout: 120_000 }, () => {
     assert.deepEqual([...events[0]!.args], [taskId, root, tx.identity, ethereumAddressOf(coordinator.id)])
   })
 
-  it('refuses a second anchor for the same task, even with another root', async () => {
+  it('refuses a second anchor of the same identity for the same task, even with another root', async () => {
     const taskId = randomTaskId()
     const root = randomRoot()
     await anchorTaskRoot(coordinator.actor, coordinator.id, location, { taskId, root })
@@ -92,7 +92,17 @@ describe('task anchors on a local chain', { timeout: 120_000 }, () => {
       anchorTaskRoot(coordinator.actor, coordinator.id, location, { taskId, root: randomRoot() }),
       (e) => revertReason(e) === 'AlreadyAnchored',
     )
-    assert.equal((await readTaskAnchor(coordinator.actor.provider, location, taskId))?.root, root)
+    assert.equal((await readTaskAnchor(coordinator.actor.provider, location, { identity: coordinator.id.did, taskId }))?.root, root)
+  })
+
+  it("keeps each identity's anchors apart: a participant who anchors the task first does not take the coordinator's place", async () => {
+    const taskId = randomTaskId()
+    const junk = randomRoot()
+    const root = randomRoot()
+    await anchorTaskRoot(other.actor, other.id, location, { taskId, root: junk })
+    await anchorTaskRoot(coordinator.actor, coordinator.id, location, { taskId, root })
+    assert.equal((await readTaskAnchor(coordinator.actor.provider, location, { identity: coordinator.id.did, taskId }))?.root, root)
+    assert.equal((await readTaskAnchor(coordinator.actor.provider, location, { identity: ethereumAddressOf(other.id), taskId }))?.root, junk)
   })
 
   it('refuses to anchor for an identity the signer does not own', async () => {
@@ -102,7 +112,7 @@ describe('task anchors on a local chain', { timeout: 120_000 }, () => {
       contract.anchor!(taskId, randomRoot(), ethereumAddressOf(coordinator.id)),
       (e) => revertReason(e) === 'NotIdentityOwner',
     )
-    assert.equal(await readTaskAnchor(other.actor.provider, location, taskId), undefined)
+    assert.equal(await readTaskAnchor(other.actor.provider, location, { identity: coordinator.id.did, taskId }), undefined)
   })
 
   it('refuses the zero root, which means "not anchored"', async () => {
@@ -113,7 +123,7 @@ describe('task anchors on a local chain', { timeout: 120_000 }, () => {
   })
 
   it('reads nothing for a task that was never anchored', async () => {
-    assert.equal(await readTaskAnchor(coordinator.actor.provider, location, randomTaskId()), undefined)
+    assert.equal(await readTaskAnchor(coordinator.actor.provider, location, { identity: coordinator.id.did, taskId: randomTaskId() }), undefined)
   })
 
   it('rejects malformed task ids and roots before sending anything', async () => {
@@ -125,7 +135,8 @@ describe('task anchors on a local chain', { timeout: 120_000 }, () => {
       anchorTaskRoot(coordinator.actor, coordinator.id, location, { taskId: randomTaskId(), root: 'root' }),
       /root must be 0x followed by 64 hex digits/,
     )
-    await assert.rejects(readTaskAnchor(coordinator.actor.provider, location, 'task-1'), /taskId must be/)
+    await assert.rejects(readTaskAnchor(coordinator.actor.provider, location, { identity: coordinator.id.did, taskId: 'task-1' }), /taskId must be/)
+    await assert.rejects(readTaskAnchor(coordinator.actor.provider, location, { identity: 'someone', taskId: randomTaskId() }), /not an Ethereum address or a did:ethr/)
   })
 
   it('lets the new owner anchor after an owner change, and not the old key', async () => {
@@ -139,7 +150,7 @@ describe('task anchors on a local chain', { timeout: 120_000 }, () => {
       (e) => revertReason(e) === 'NotIdentityOwner',
     )
     const tx = await anchorTaskRoot(rotating.actor, rotating.id, location, { taskId, root: randomRoot() }, { signer: newOwner })
-    const record = await readTaskAnchor(rotating.actor.provider, location, taskId)
+    const record = await readTaskAnchor(rotating.actor.provider, location, { identity: rotating.id.did, taskId })
     assert.equal(record?.identity, ethereumAddressOf(rotating.id))
     assert.equal(record?.root, tx.root)
   })

@@ -122,7 +122,7 @@ describe("Alice's trip", { timeout: 300_000 }, () => {
       const assistant = await openWorldActor(world.deployment, 'assistant')
       try {
         const location = { chainId: world.deployment.network.chainId, address: world.deployment.contracts.taskAnchor }
-        const anchor = await readTaskAnchor(assistant.actor.provider, location, trip.taskId)
+        const anchor = await readTaskAnchor(assistant.actor.provider, location, { identity: world.deployment.dids.assistant, taskId: trip.taskId })
         assert.equal(anchor?.root, finish.root)
         assert.equal(anchor?.blockNumber, finish.anchor?.blockNumber)
         const record = await verifyRecord(assistant.actor, finish.record!, { kind: 'anchor-record', signer: dids.assistant })
