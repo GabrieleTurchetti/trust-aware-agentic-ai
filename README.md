@@ -15,12 +15,11 @@ The main library is written in TypeScript. It is the npm package `trust-aware-ag
 
 | Path | Content |
 |---|---|
-| [`src/`](src/) | The library: DIDs, Verifiable Credentials and Presentations, revocation, verification |
-| [`contracts/`](contracts/) | `StatusList.sol`, the on-chain revocation list used by the library |
+| [`src/`](src/) | The library: DIDs, Verifiable Credentials and Presentations, revocation, verification, signed Agent Cards, discovery, the Web of Trust, delegation chains, the signed task log, co-signing, anchoring and dispute evidence; [`src/adk/`](src/adk/) serves and calls ADK agents over A2A with the extension |
+| [`contracts/`](contracts/) | `StatusList.sol`, the on-chain revocation lists, and `TaskAnchor.sol`, the anchors of task roots |
 | [`tests/`](tests/) | Unit tests of the library |
-| [`examples/veramo_credentials/`](examples/veramo_credentials/) | The credential checks of the end-to-end scenario on a local chain, built on the library |
-| [`examples/end_to_end/`](examples/end_to_end/) | The end-to-end scenario, step by step |
-| [`examples/a2a_network/`](examples/a2a_network/) | An early Python prototype of the agent network: an assistant discovers travel agents through their Agent Cards and delegates tasks to them, without the trust layer. It is a self-contained Python project. |
+| [`spec/ssi-trust/v1/`](spec/ssi-trust/v1/SPEC.md) | The specification of the A2A extension |
+| [`examples/trip_planner/`](examples/trip_planner/) | The complete example: Alice's trip, booked by A2A agents that verify each other, with delegations, a signed and anchored log, a dispute, attacks and an evaluation |
 
 To install the library and run its unit tests, with Node.js 26 (see [`.nvmrc`](.nvmrc)):
 
