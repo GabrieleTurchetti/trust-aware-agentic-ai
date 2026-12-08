@@ -6,9 +6,12 @@ import {
   AGENT_CARD_SERVICE_TYPE,
   type AgentCardLike,
   agentCardSigningPayload,
+  type CallerRequirements,
   cardSignatureHeader,
   type ChainSetup,
   ethereumAddressOf,
+  EXTENSION_URI,
+  extensionParamErrors,
   fundAddress,
   JWT_CREDENTIAL_FORMAT,
   REASON,
@@ -17,6 +20,7 @@ import {
   signAgentCard,
   SSI_EXTENSION_URI,
   ssiExtensionOf,
+  type SsiExtensionParams,
   verifyAgentCard,
   withSsiExtension,
 } from 'trust-aware-agentic-ai'
@@ -34,6 +38,71 @@ function baseCard(name: string): AgentCardLike {
     capabilities: { streaming: true },
   }
 }
+
+const ACTIONS = {
+  'flight.book': {
+    constraints: {
+      traveller: { rule: 'equal', type: 'string' },
+      maxAmount: { rule: 'max', type: 'money' },
+    },
+  },
+} as const satisfies SsiExtensionParams['actions']
+
+const REQUIREMENTS: CallerRequirements = {
+  signedRequests: true,
+  delegatedActions: ['flight.book'],
+  delegationFormats: [JWT_CREDENTIAL_FORMAT],
+  maxDelegationDepth: 3,
+}
+
+/** Extension params with caller requirements and action schemas. */
+const fullParams = (did: string): SsiExtensionParams => ({
+  did,
+  credentialFormats: [JWT_CREDENTIAL_FORMAT],
+  attestedSkills: [SKILL],
+  callerRequirements: REQUIREMENTS,
+  actions: ACTIONS,
+})
+
+describe('the extension URI', () => {
+  it('is versioned and keeps its former name as an alias', () => {
+    assert.match(EXTENSION_URI, /\/v1$/)
+    assert.equal(SSI_EXTENSION_URI, EXTENSION_URI)
+  })
+})
+
+describe('extension params', () => {
+  it('are well formed with caller requirements and action schemas, or without them', () => {
+    assert.deepEqual(extensionParamErrors(fullParams('did:ethr:x')), [])
+    assert.deepEqual(extensionParamErrors({ did: 'did:ethr:x', credentialFormats: [], attestedSkills: [] }), [])
+  })
+
+  it('list every problem: unknown params, malformed schemas, delegated actions without a schema', () => {
+    const errors = extensionParamErrors({
+      ...fullParams('did:ethr:x'),
+      trustMe: true,
+      actions: { 'flight.book': { constraints: { maxAmount: { rule: 'max', type: 'string' } } } },
+      callerRequirements: { ...REQUIREMENTS, delegatedActions: ['hotel.reserve'], maxDelegationDepth: 0 },
+    })
+    assert.ok(errors.includes('unknown param "trustMe"'), errors.join('; '))
+    assert.ok(errors.some((e) => /rule "max" does not apply to values of type "string"/.test(e)), errors.join('; '))
+    assert.ok(errors.some((e) => /maxDelegationDepth must be a positive integer/.test(e)), errors.join('; '))
+    assert.ok(errors.some((e) => /delegated action "hotel.reserve" has no schema/.test(e)), errors.join('; '))
+    assert.deepEqual(extensionParamErrors({ did: 'not a did', credentialFormats: 'jwt', attestedSkills: [1] }), [
+      'did must be a DID',
+      'credentialFormats must be an array of strings',
+      'attestedSkills must be an array of strings',
+    ])
+  })
+
+  it('are read back from a card, the optional ones only when well formed', () => {
+    const card = withSsiExtension(baseCard('ITA'), fullParams('did:ethr:x'))
+    assert.deepEqual(ssiExtensionOf(card)?.params, fullParams('did:ethr:x'))
+    const malformed = withSsiExtension(baseCard('ITA'), { ...fullParams('did:ethr:x'), actions: { book: { constraints: {} } } })
+    assert.equal(ssiExtensionOf(malformed)?.params.actions, undefined)
+    assert.equal(ssiExtensionOf(malformed)?.params.callerRequirements, undefined)
+  })
+})
 
 describe('ssiExtensionOf', () => {
   it('reads the extension params of a card, ignoring malformed declarations', () => {
@@ -168,5 +237,33 @@ describe('Agent Cards bound to DIDs', { timeout: 120_000 }, () => {
     assert.equal((await resolveAndVerifyAgentCard(booking.actor, rotating.id.did)).ok, true)
     await changeOwner(rotating.actor, rotating.id, Wallet.createRandom().address)
     assert.equal((await resolveAndVerifyAgentCard(booking.actor, rotating.id.did)).reason, REASON.cardKey)
+  })
+
+  it('accepts a card that publishes its caller requirements and action schemas, and rejects malformed ones', async () => {
+    const declared = withSsiExtension(baseCard('ita'), fullParams(ita.id.did))
+    const signed = await signAgentCard(ita.actor, ita.id, declared)
+    const result = await verifyAgentCard(booking.actor, signed, { did: ita.id.did, cardUrl: itaCardUrl, skill: SKILL })
+    assert.equal(result.ok, true, result.reason)
+
+    // Correctly signed by its DID, but the action schema does not follow the vocabulary.
+    const malformed = await signAgentCard(
+      ita.actor,
+      ita.id,
+      withSsiExtension(baseCard('ita'), {
+        ...fullParams(ita.id.did),
+        actions: { 'flight.book': { constraints: { maxAmount: { rule: 'atMost', type: 'money' } } } },
+      } as unknown as SsiExtensionParams),
+    )
+    const rejected = await verifyAgentCard(booking.actor, malformed, { did: ita.id.did, cardUrl: itaCardUrl })
+    assert.equal(rejected.reason, REASON.cardParams)
+    assert.match(String((rejected.details?.errors as string[])[0]), /unknown rule "atMost"/)
+  })
+
+  it('rejects a card whose action schema was changed after signing', async () => {
+    const signed = await signAgentCard(ita.actor, ita.id, withSsiExtension(baseCard('ita'), fullParams(ita.id.did)))
+    const weakened = structuredClone(signed) as AgentCardLike
+    const params = weakened.capabilities!.extensions![0]!.params as unknown as SsiExtensionParams
+    params.actions!['flight.book']!.constraints['maxAmount'] = { rule: 'min', type: 'money' }
+    assert.equal((await verifyAgentCard(booking.actor, weakened, { did: ita.id.did, cardUrl: itaCardUrl })).reason, REASON.cardSignature)
   })
 })

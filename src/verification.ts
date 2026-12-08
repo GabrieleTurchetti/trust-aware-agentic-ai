@@ -8,8 +8,10 @@
  * Veramo verifies signatures, challenge and validity periods. What Veramo does
  * not do is done here: the embedded credentials of a presentation are verified
  * one by one, the status bit is read right after the signature check, and the
- * verifier's policy is applied (subject = holder, requested skill, trusted
- * issuers).
+ * verifier's policy is applied (subject = holder, requested skill, then trust
+ * in the issuer: a fixed list, or a {@link TrustEvaluator} such as a Web of
+ * Trust score, see trust.ts). Only a valid credential gets its issuer
+ * evaluated.
  */
 import type {
   DIDDocument,
@@ -22,7 +24,7 @@ import type {
 import { decodeCredentialToObject, decodePresentationToObject, extractIssuer } from '@veramo/utils'
 import { performance } from 'node:perf_hooks'
 import type { Actor } from './actor.js'
-import { SKILL_CREDENTIAL_TYPE } from './credentials.js'
+import { jwtHash, SKILL_CREDENTIAL_TYPE } from './credentials.js'
 import type { CheckResult } from './events.js'
 import { resolveDidDocument } from './identity.js'
 
@@ -40,6 +42,8 @@ export const REASON = {
   subject: 'subject mismatch',
   skill: 'skill mismatch',
   issuer: 'untrusted issuer',
+  noTrustPath: 'no trust path',
+  belowThreshold: 'trust score below threshold',
   revoked: 'revoked credential',
   statusUnavailable: 'status check unavailable',
   serviceFound: 'service endpoint found',
@@ -59,6 +63,7 @@ export const REASON = {
   cardKey: 'Agent Card key not in DID document',
   cardBinding: 'Agent Card not bound to DID',
   cardSkill: 'skill not in Agent Card',
+  cardParams: 'invalid extension params',
   // Challenge and signed task requests (challenge.ts)
   challengeResponse: 'invalid challenge response',
   holder: 'holder mismatch',
@@ -72,6 +77,49 @@ export const REASON = {
   nonceReplayed: 'nonce already used',
   nonceExpired: 'expired nonce',
   extensionRequired: 'SSI extension required',
+  // Delegation chains and budgets (delegation.ts)
+  delegationVerified: 'delegation chain verified',
+  delegationMissing: 'missing delegation',
+  delegationTooLong: 'delegation chain too long',
+  delegationInvalid: 'invalid delegation',
+  delegationSignature: 'invalid delegation signature',
+  delegationNotYetValid: 'delegation not yet valid',
+  delegationExpired: 'expired delegation',
+  delegationRevoked: 'revoked delegation',
+  delegationRoot: 'delegation root not signed by the principal',
+  delegationBroken: 'broken delegation chain',
+  delegationAudience: 'delegation not addressed to this agent',
+  delegationSigner: 'request not signed by the last delegator',
+  delegationAuthorization: 'request not bound to its delegation',
+  delegationNoTask: 'delegation not bound to a task',
+  delegationTask: 'delegation bound to another task',
+  actionUnknown: 'unknown action',
+  actionNotDelegated: 'action not delegated',
+  constraintsInvalid: 'invalid constraints',
+  delegationWidens: 'delegation widens its parent',
+  requestOutsideDelegation: 'request outside its delegation',
+  budgetExceeded: 'delegated budget exceeded',
+  currencyMismatch: 'currency mismatch',
+  actionMissing: 'missing action',
+  // The signed log and its roots (tasklog.ts, cosign.ts)
+  recordInvalid: 'invalid log record',
+  requestTask: 'request task mismatch',
+  responseVerified: 'response verified',
+  responseMissing: 'missing signed response',
+  responseInvalid: 'invalid signed response',
+  responseContent: 'response content mismatch',
+  receiptInvalid: 'invalid receipt',
+  logMatches: 'logs match',
+  logMismatch: 'logs differ',
+  proofInvalid: 'invalid inclusion proof',
+  cosigned: 'root co-signed',
+  cosignRefused: 'co-signature refused',
+  cosignMissing: 'no co-signature before the deadline',
+  cosignInvalid: 'invalid co-signature',
+  // Evidence of a dispute (evidence.ts)
+  evidenceVerified: 'evidence verified',
+  evidenceInvalid: 'invalid evidence',
+  notAnchored: 'task not anchored',
 } as const
 
 export type Reason = (typeof REASON)[keyof typeof REASON]
@@ -97,13 +145,37 @@ export interface VerifyCredentialOptions {
   statusChecker?: StatusChecker
 }
 
+/** What a {@link TrustEvaluator} decides about: a valid skill credential of the holder. */
+export interface TrustEvaluationInput {
+  /** The DID of the agent that presented the credential (its subject). */
+  holder: string
+  /** The DID of the credential's issuer. */
+  issuer: string
+  skill: string
+  credential: VerifiableCredential
+}
+
+export interface TrustEvaluation {
+  ok: boolean
+  /** `accepted`, or why not, e.g. `no trust path`, `trust score below threshold`. */
+  reason: string
+  /** The agent's trust score, when the evaluator computes one. */
+  score?: number
+  details?: Record<string, unknown>
+}
+
+/** Decides whether the verifier trusts the issuer of a valid credential, e.g. with a Web of Trust score. */
+export type TrustEvaluator = (input: TrustEvaluationInput) => Promise<TrustEvaluation>
+
 export interface VerifyPresentationOptions extends VerifyCredentialOptions {
   /** The challenge the verifier sent; the presentation must be signed over it. */
   challenge: string
   /** Skill the verifier is looking for, matched against `credentialSubject.skill`. */
   skill?: string
-  /** Issuer DIDs trusted for that skill. When omitted, any issuer is accepted. */
+  /** Issuer DIDs trusted for that skill (a fixed list). */
   trustedIssuers?: string[]
+  /** Decides on the issuer of each valid skill credential, after the other checks. */
+  evaluator?: TrustEvaluator
 }
 
 type Timer = () => number
@@ -200,11 +272,14 @@ function isSkillCredential(vc: VerifiableCredential): boolean {
  *
  * 1. presentation signature, holder, challenge and audience (Veramo);
  * 2. every embedded credential, with {@link verifyCredential}, including its status bit;
- * 3. a skill credential for the requested skill whose subject is the holder
- *    and whose issuer is trusted.
+ * 3. a skill credential for the requested skill whose subject is the holder;
+ * 4. trust in its issuer: in the fixed list `trustedIssuers` when given, then
+ *    by the `evaluator` when given. With several such credentials the best
+ *    evaluation decides. When neither is given, any issuer is accepted.
  *
  * The credentials are taken from the signed JWT payload, never from the outer
- * JSON, so that a tampered JSON copy cannot change what is verified.
+ * JSON, so that a tampered JSON copy cannot change what is verified. A
+ * revoked or otherwise invalid credential is rejected before any evaluation.
  */
 export async function verifyPresentation(
   verifier: Actor,
@@ -239,7 +314,11 @@ export async function verifyPresentation(
     if (!check.ok) {
       return failure(check.reason, elapsed, { holder, ...check.details })
     }
-    verified.push({ vc: decodeCredentialToObject(credential), details: check.details ?? {} })
+    const jwt = typeof credential === 'string' ? credential : credential.proof?.jwt
+    verified.push({
+      vc: decodeCredentialToObject(credential),
+      details: { ...check.details, ...(typeof jwt === 'string' ? { credential: jwtHash(jwt) } : {}) },
+    })
   }
 
   const skillCredentials = verified.filter(({ vc }) => isSkillCredential(vc))
@@ -254,20 +333,46 @@ export async function verifyPresentation(
     })
   }
 
-  const { vc, details } = matching[0]!
-  const issuer = extractIssuer(vc, { removeParameters: true })
-  if (vc.credentialSubject.id !== holder) {
-    return failure(REASON.subject, elapsed, { holder, subject: vc.credentialSubject.id })
+  const own = matching.filter(({ vc }) => vc.credentialSubject.id === holder)
+  if (own.length === 0) {
+    return failure(REASON.subject, elapsed, { holder, subject: matching[0]!.vc.credentialSubject.id })
   }
-  if (options.trustedIssuers && !options.trustedIssuers.includes(issuer)) {
-    return failure(REASON.issuer, elapsed, { holder, issuer, trustedIssuers: options.trustedIssuers })
+  let candidates = own.map(({ vc, details }) => ({ vc, details, issuer: extractIssuer(vc, { removeParameters: true }) }))
+  if (options.trustedIssuers) {
+    const trusted = candidates.filter(({ issuer }) => options.trustedIssuers!.includes(issuer))
+    if (trusted.length === 0) {
+      return failure(REASON.issuer, elapsed, { holder, issuer: candidates[0]!.issuer, trustedIssuers: options.trustedIssuers })
+    }
+    candidates = trusted
   }
-  return {
-    ok: true,
-    reason: REASON.accepted,
-    durationMs: elapsed(),
-    details: { holder, issuer, skill: vc.credentialSubject.skill, ...details },
+  if (!options.evaluator) {
+    const { vc, details, issuer } = candidates[0]!
+    return { ok: true, reason: REASON.accepted, durationMs: elapsed(), details: { holder, issuer, skill: vc.credentialSubject.skill, ...details } }
   }
+
+  // Every candidate is evaluated; the best evaluation decides (accepted first, then the highest score).
+  let best: { evaluation: TrustEvaluation; candidate: (typeof candidates)[number] } | undefined
+  for (const candidate of candidates) {
+    const evaluation = await options.evaluator({
+      holder,
+      issuer: candidate.issuer,
+      skill: String(candidate.vc.credentialSubject.skill),
+      credential: candidate.vc,
+    })
+    const rank = (e: TrustEvaluation) => (e.ok ? 2 : 0) + (e.score ?? 0)
+    if (!best || rank(evaluation) > rank(best.evaluation)) best = { evaluation, candidate }
+  }
+  const { evaluation, candidate } = best!
+  const details = {
+    holder,
+    issuer: candidate.issuer,
+    skill: candidate.vc.credentialSubject.skill,
+    ...candidate.details,
+    ...(evaluation.score !== undefined ? { score: evaluation.score } : {}),
+    ...evaluation.details,
+  }
+  if (!evaluation.ok) return failure(evaluation.reason, elapsed, details)
+  return { ok: true, reason: REASON.accepted, durationMs: elapsed(), details }
 }
 
 /**

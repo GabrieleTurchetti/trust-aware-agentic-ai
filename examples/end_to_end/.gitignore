@@ -1,7 +1,0 @@
-node_modules/
-.env
-data/
-events/*.jsonl
-*.sqlite
-*.sqlite-journal
-*.log

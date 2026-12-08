@@ -9,9 +9,11 @@
  * extension params: the index keeps the card only if that DID stands for the
  * identity that registered the service.
  *
- * The index is a cache of untrusted data, used to find candidates by skill.
- * A client re-resolves every DID it picks and verifies its card again before
- * relying on it (see `resolveAndVerifyAgentCard` in cards.ts).
+ * The index is a cache of untrusted data, used to find candidates by skill,
+ * and it keeps nothing but DIDs: skill → DIDs. A client takes only the DIDs
+ * from it, then resolves each DID and verifies the card it finds there (see
+ * `resolveAndVerifyAgentCard` in cards.ts): names, URLs and cards come from
+ * the DID document and the card, never from the index.
  */
 import { decodeBytes32String, getAddress, Interface } from 'ethers'
 import { performance } from 'node:perf_hooks'
@@ -28,15 +30,12 @@ export const AGENT_CARD_ATTRIBUTE = `did/svc/${AGENT_CARD_SERVICE_TYPE}`
 
 const registryEvents = new Interface([DID_ATTRIBUTE_CHANGED_EVENT])
 
+/** What the crawler learns about one agent: its DID and the skills its card lists. */
 export interface DiscoveryEntry {
   /** The agent's DID, as named by its card. */
   did: string
-  /** Name in the card. */
-  name: string
-  /** Where the card was found, i.e. the `AgentCard` service of the DID document. */
-  cardUrl: string
   /** Skill ids listed in the card. */
-  skills: string[]
+  skills: readonly string[]
 }
 
 export interface SkippedCard {
@@ -45,22 +44,40 @@ export interface SkippedCard {
   reason: string
 }
 
-/** Skills to DIDs, from the cards found on-chain. */
+/** Skills to DIDs, from the cards found on-chain. Nothing else is kept. */
 export class DiscoveryIndex {
-  constructor(readonly entries: readonly DiscoveryEntry[]) {}
+  private readonly bySkill = new Map<string, string[]>()
+  private readonly all: string[] = []
 
-  /** The agents whose card lists `skill`, in registration order. */
-  lookup(skill: string): DiscoveryEntry[] {
-    return this.entries.filter((entry) => entry.skills.includes(skill))
+  constructor(entries: Iterable<DiscoveryEntry> = []) {
+    for (const { did, skills } of entries) {
+      if (!this.all.includes(did)) this.all.push(did)
+      for (const skill of skills) {
+        const dids = this.bySkill.get(skill) ?? []
+        if (!dids.includes(did)) dids.push(did)
+        this.bySkill.set(skill, dids)
+      }
+    }
   }
 
-  /** Every skill in the index. */
+  /** The DIDs of the agents whose card lists `skill`, in registration order. */
+  lookup(skill: string): string[] {
+    return [...(this.bySkill.get(skill) ?? [])]
+  }
+
+  /** Every skill in the index, sorted. */
   get skills(): string[] {
-    return [...new Set(this.entries.flatMap((entry) => entry.skills))].sort()
+    return [...this.bySkill.keys()].sort()
   }
 
+  /** Every DID in the index, in registration order. */
+  get dids(): string[] {
+    return [...this.all]
+  }
+
+  /** Number of DIDs in the index. */
   get size(): number {
-    return this.entries.length
+    return this.all.length
   }
 }
 
@@ -150,8 +167,7 @@ export async function crawlRegistry(actor: Actor, options: CrawlOptions = {}): P
           } else if (didEthrAddress(did) !== identity) {
             results.push({ identity, cardUrl, reason: `the card names ${did}, which is not this identity` })
           } else {
-            const name = (card as { name?: unknown }).name
-            results.push({ did, name: typeof name === 'string' ? name : did, cardUrl, skills: skillIdsOf(card) })
+            results.push({ did, skills: skillIdsOf(card) })
           }
         }
         return results

@@ -21,8 +21,7 @@ import {
 
 /**
  * Ports of the local chains started by the test files that need one. They
- * differ from the ports of examples/veramo_credentials (8545 for its demo,
- * 8546 for its tests) and of examples/end_to_end (8560 to 8563), so
+ * differ from the ports of examples/trip_planner (8570 to 8579), so
  * everything can run at the same time. HTTP servers use free ports.
  */
 export const TEST_PORTS = {
@@ -35,6 +34,10 @@ export const TEST_PORTS = {
   challenge: 8553,
   discovery: 8554,
   adk: 8555,
+  anchor: 8556,
+  trust: 8557,
+  delegation: 8558,
+  tasklog: 8559,
 } as const
 
 /**

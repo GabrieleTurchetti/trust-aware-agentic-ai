@@ -2,7 +2,8 @@ import { defineConfig } from 'hardhat/config'
 
 /**
  * Hardhat is used for two things only:
- *  - compiling `contracts/StatusList.sol` (`npm run compile`);
+ *  - compiling the contracts in `contracts/` (`npm run compile`): `StatusList`
+ *    and `TaskAnchor`, with the `IERC1056` interface they share;
  *  - running the local JSON-RPC chain (`hardhat node`), which the tests and
  *    the examples start and stop by themselves (see `src/chain.ts`).
  *

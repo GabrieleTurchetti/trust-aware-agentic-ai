@@ -2,7 +2,7 @@
  * Issuing credentials and building presentations.
  *
  * Credentials and presentations use the JWT proof format (`application/vc+jwt`
- * in the Agent Card of the end-to-end example), signed with ES256K by the
+ * in the `credentialFormats` of the Agent Card), signed with ES256K by the
  * secp256k1 key that controls the signer's did:ethr.
  */
 import type {
@@ -11,7 +11,8 @@ import type {
   VerifiablePresentation,
   W3CVerifiableCredential,
 } from '@veramo/core-types'
-import { randomBytes } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
+import { decodeCredentialToObject } from '@veramo/utils'
 import type { Actor } from './actor.js'
 
 export const SKILL_CREDENTIAL_TYPE = 'SkillCredential'
@@ -26,7 +27,7 @@ export interface SkillCredentialInput {
   subject: string
   /** Skill id, e.g. `flight-booking`. */
   skill: string
-  /** Free-text licence information, as in the end-to-end example. */
+  /** Free-text licence information, e.g. a licence number. */
   licence?: string
   issuanceDate?: Date
   /** Defaults to one year after the issuance date. */
@@ -58,6 +59,26 @@ export async function issueSkillCredential(
     },
     proofFormat: 'jwt',
   })
+}
+
+/** A credential read from its compact JWT (not verified), e.g. to keep it in a data store. */
+export function credentialFromJwt(jwt: string): VerifiableCredential {
+  return decodeCredentialToObject(jwt)
+}
+
+/** The compact JWT of a credential issued with the JWT proof format. */
+export function credentialJwt(credential: VerifiableCredential | string): string {
+  const jwt = typeof credential === 'string' ? credential : credential.proof?.jwt
+  if (typeof jwt !== 'string') throw new Error('the credential has no JWT proof')
+  return jwt
+}
+
+/**
+ * base64url SHA-256 of a JWT: how a credential is referred to in logs and
+ * decisions, and how a delegation names its parent.
+ */
+export function jwtHash(jwt: string): string {
+  return createHash('sha256').update(jwt, 'ascii').digest('base64url')
 }
 
 /** A fresh, unpredictable challenge for a presentation request. */

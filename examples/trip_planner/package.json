@@ -1,0 +1,36 @@
+{
+  "name": "trip-planner-example",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Alice's trip to London, booked by A2A agents that verify each other with the SSI trust extension of trust-aware-agentic-ai: Web of Trust scores, delegation chains, a signed and anchored log, disputes and attacks",
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "scripts": {
+    "compile": "npm run -s --prefix ../.. compile",
+    "trip:chain": "npm run -s compile && tsx scenarios/chain.ts",
+    "trip:setup": "npm run -s compile && tsx issuers/setup.ts",
+    "trip:wallet": "tsx wallet/cli.ts",
+    "trip:run": "npm run -s compile && tsx scenarios/run.ts",
+    "trip:baseline": "npm run -s compile && tsx scenarios/baseline.ts",
+    "trip:dispute": "npm run -s compile && tsx scenarios/dispute.ts",
+    "trip:arbiter": "tsx arbiter/cli.ts",
+    "trip:attacks": "npm run -s compile && tsx scenarios/attacks.ts",
+    "trip:eval": "npm run -s compile && tsx scenarios/eval.ts",
+    "test": "npm run -s compile && node --import tsx --test --test-concurrency=1 \"tests/**/*.test.ts\"",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "trust-aware-agentic-ai": "file:../.."
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "tsx": "4.23.15",
+    "typescript": "5.9.3"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true
+  }
+}

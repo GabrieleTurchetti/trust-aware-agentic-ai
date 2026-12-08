@@ -29,15 +29,25 @@ describe('didEthrAddress', () => {
 })
 
 describe('DiscoveryIndex', () => {
-  it('finds agents by skill', () => {
-    const index = new DiscoveryIndex([
-      { did: 'did:a', name: 'A', cardUrl: 'http://a', skills: ['flight-booking'] },
-      { did: 'did:b', name: 'B', cardUrl: 'http://b', skills: ['hotel-booking', 'flight-booking'] },
-    ])
-    assert.deepEqual(index.lookup('flight-booking').map((e) => e.did), ['did:a', 'did:b'])
-    assert.deepEqual(index.lookup('hotel-booking').map((e) => e.did), ['did:b'])
+  const index = new DiscoveryIndex([
+    { did: 'did:a', skills: ['flight-booking'] },
+    { did: 'did:b', skills: ['hotel-booking', 'flight-booking'] },
+    { did: 'did:a', skills: ['flight-booking'] },
+  ])
+
+  it('finds the DIDs of the agents with a skill, in registration order', () => {
+    assert.deepEqual(index.lookup('flight-booking'), ['did:a', 'did:b'])
+    assert.deepEqual(index.lookup('hotel-booking'), ['did:b'])
     assert.deepEqual(index.lookup('car-rental'), [])
     assert.deepEqual(index.skills, ['flight-booking', 'hotel-booking'])
+    assert.deepEqual(index.dids, ['did:a', 'did:b'])
+    assert.equal(index.size, 2)
+  })
+
+  it('keeps nothing but DIDs, and hands out copies', () => {
+    for (const did of index.lookup('flight-booking')) assert.equal(typeof did, 'string')
+    index.lookup('flight-booking').push('did:injected')
+    assert.deepEqual(index.lookup('flight-booking'), ['did:a', 'did:b'])
   })
 })
 
@@ -90,13 +100,11 @@ describe('crawling the registry', { timeout: 120_000 }, () => {
     assert.deepEqual(identities, [ita, hotel, impostor, offline, plain].map((a) => ethereumAddressOf(a.id)))
   })
 
-  it('indexes the cards by skill under the DID they name', async () => {
+  it('indexes the cards by skill under the DID they name, and keeps only the DIDs', async () => {
     const { index, skipped } = await crawlRegistry(client.actor)
-    assert.deepEqual(index.entries, [
-      { did: ita.id.did, name: 'ita', cardUrl: `${server.baseUrl}/ita/.well-known/agent-card.json`, skills: ['flight-booking'] },
-      { did: hotel.id.did, name: 'hotel', cardUrl: `${server.baseUrl}/hotel/.well-known/agent-card.json`, skills: ['hotel-booking'] },
-    ])
-    assert.deepEqual(index.lookup('flight-booking').map((e) => e.name), ['ita'])
+    assert.deepEqual(index.dids, [ita.id.did, hotel.id.did])
+    assert.deepEqual(index.lookup('flight-booking'), [ita.id.did])
+    assert.deepEqual(index.lookup('hotel-booking'), [hotel.id.did])
     const reasons = Object.fromEntries(skipped.map((s) => [s.identity, s.reason]))
     assert.match(reasons[ethereumAddressOf(impostor.id)]!, /names .* which is not this identity/)
     assert.match(reasons[ethereumAddressOf(offline.id)]!, /^Agent Card unavailable/)
@@ -105,6 +113,6 @@ describe('crawling the registry', { timeout: 120_000 }, () => {
 
   it('leaves out the DIDs it is told to', async () => {
     const { index } = await crawlRegistry(client.actor, { exclude: [ita.id.did] })
-    assert.deepEqual(index.entries.map((e) => e.name), ['hotel'])
+    assert.deepEqual(index.dids, [hotel.id.did])
   })
 })

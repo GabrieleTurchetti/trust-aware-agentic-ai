@@ -5,11 +5,17 @@ import {
   type ChainSetup,
   createChallenge,
   createStatusChecker,
+  DEFAULT_NONCE_TTL_MS,
   ethereumAddressOf,
   fundAddress,
   issueSkillCredential,
   NonceStore,
+  newSalt,
   parseSsiMessage,
+  randomTaskId,
+  readRecord,
+  saltedHash,
+  signReceipt,
   REASON,
   setupLocalChain,
   signTaskRequest,
@@ -42,12 +48,44 @@ describe('NonceStore', () => {
     const nonces = new NonceStore()
     assert.notEqual(nonces.issue('did:a'), nonces.issue('did:a'))
   })
+
+  it('lets a nonce live one minute by default', () => {
+    assert.equal(DEFAULT_NONCE_TTL_MS, 60_000)
+    let now = 0
+    const nonces = new NonceStore({ now: () => now })
+    const fresh = nonces.issue('did:a')
+    const stale = nonces.issue('did:a')
+    now = DEFAULT_NONCE_TTL_MS - 1
+    assert.equal(nonces.consume(fresh, 'did:a'), 'ok')
+    now = DEFAULT_NONCE_TTL_MS
+    assert.equal(nonces.consume(stale, 'did:a'), 'expired')
+  })
 })
 
 describe('parseSsiMessage', () => {
-  it('reads the three messages and nothing else', () => {
+  it('reads the four messages and nothing else', () => {
     assert.deepEqual(parseSsiMessage({ type: 'challenge', did: 'did:a', nonce: 'n', extra: 1 }), { type: 'challenge', did: 'did:a', nonce: 'n' })
-    assert.equal(parseSsiMessage({ type: 'task-request', request: 'a.b.c' })?.type, 'task-request')
+    assert.equal(parseSsiMessage({ type: 'task-request', request: 'a.b.c', salt: 's' })?.type, 'task-request')
+    assert.equal(parseSsiMessage({ type: 'task-request', request: 'a.b.c' }), undefined, 'a request comes with the salt of its hash')
+    assert.equal(parseSsiMessage({ type: 'task-request', request: 'a.b.c', salt: 's', delegations: [1] }), undefined)
+    assert.deepEqual(parseSsiMessage({ type: 'task-response', did: 'did:s', nonce: 'm2', response: 'r', receipt: 'c', salt: 's', other: 1 }), {
+      type: 'task-response',
+      did: 'did:s',
+      nonce: 'm2',
+      receipt: 'c',
+      response: 'r',
+      salt: 's',
+    })
+    assert.deepEqual(parseSsiMessage({ type: 'close', did: 'did:c', taskId: 't', receipts: ['r'] }), { type: 'close', did: 'did:c', taskId: 't', receipts: ['r'] })
+    assert.equal(parseSsiMessage({ type: 'close', taskId: 't', receipts: ['r'] }), undefined)
+    const root = `0x${'ab'.repeat(32)}`
+    assert.equal(parseSsiMessage({ type: 'cosign-request', taskId: 't', root, size: 3, leaf: 'l', index: 1, path: [root] })?.type, 'cosign-request')
+    assert.equal(parseSsiMessage({ type: 'cosign-request', taskId: 't', root, size: 3, leaf: 'l', index: 1, path: ['0x12'] }), undefined)
+    assert.equal(parseSsiMessage({ type: 'cosignature', did: 'did:s', cosignature: 'jws' })?.type, 'cosignature')
+    assert.equal(parseSsiMessage({ type: 'cosign-refusal', did: 'did:s', reason: 'no' })?.type, 'cosign-refusal')
+    assert.equal(parseSsiMessage({ type: 'subtree-root', did: 'did:s', leaf: 'jws' })?.type, 'subtree-root')
+    assert.deepEqual(parseSsiMessage({ type: 'task-response', did: 'did:s', nonce: 'm2' }), { type: 'task-response', did: 'did:s', nonce: 'm2' })
+    assert.equal(parseSsiMessage({ type: 'task-response', did: 'did:s' }), undefined)
     assert.equal(parseSsiMessage({ type: 'challenge-response', did: 'did:a', presentation: 'jwt' }), undefined)
     assert.equal(parseSsiMessage({ type: 'challenge', did: 42, nonce: 'n' }), undefined)
     assert.equal(parseSsiMessage({ type: 'other' }), undefined)
@@ -149,6 +187,30 @@ describe('challenge and signed task requests', { timeout: 120_000 }, () => {
     assert.equal(untrusted.reason, REASON.issuer)
   })
 
+  it("rejects an answer that arrives after the client's nonce expired", async () => {
+    const { challenge, response } = await challengeServer(ita, [itaCredential])
+    const issuedAt = 1_000_000
+    const late = await verifyChallengeResponse(booking.actor, response, {
+      ...policy,
+      challenge,
+      did: ita.id.did,
+      issuedAt,
+      maxAgeMs: 5_000,
+      now: () => issuedAt + 5_001,
+    })
+    assert.equal(late.reason, REASON.nonceExpired)
+    assert.equal(late.serverNonce, undefined)
+    const inTime = await verifyChallengeResponse(booking.actor, response, {
+      ...policy,
+      challenge,
+      did: ita.id.did,
+      issuedAt,
+      maxAgeMs: 5_000,
+      now: () => issuedAt + 4_000,
+    })
+    assert.equal(inTime.ok, true, inTime.reason)
+  })
+
   it('rejects an answer that is not a challenge response', async () => {
     const challenge = createChallenge(booking.id.did)
     assert.equal((await verifyChallengeResponse(booking.actor, { type: 'other' }, { ...policy, challenge, did: ita.id.did })).reason, REASON.challengeResponse)
@@ -210,9 +272,38 @@ describe('challenge and signed task requests', { timeout: 120_000 }, () => {
       const [header, payload, signature] = request.request.split('.') as [string, string, string]
       const claims = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'))
       const forgedPayload = Buffer.from(JSON.stringify({ ...claims, aud: ita.id.did, jti: 'message-1', exp: claims.exp + 3600 })).toString('base64url')
-      assert.equal((await verify({ type: 'task-request', request: `${header}.${forgedPayload}.${signature}` })).reason, REASON.requestSignature)
+      assert.equal((await verify({ ...request, request: `${header}.${forgedPayload}.${signature}` })).reason, REASON.requestSignature)
       assert.equal((await verify(undefined)).reason, REASON.requestMissing)
-      assert.equal((await verify({ type: 'task-request', request: 'a.b.c' })).reason, REASON.requestSignature)
+      assert.equal((await verify({ type: 'task-request', request: 'a.b.c', salt: request.salt })).reason, REASON.requestSignature)
+    })
+
+    it('commits to the content with a salted hash: another salt does not match it', async () => {
+      const { request } = await signedRequest()
+      assert.equal(jwtPayload(request.request).payloadHash, saltedHash(content, request.salt))
+      assert.equal(JSON.stringify(jwtPayload(request.request)).includes('Milan'), false, 'the content is not in the request')
+      assert.equal((await verify({ ...request, salt: newSalt() })).reason, REASON.requestContent)
+      assert.equal((await verify({ ...request, salt: 'short' })).reason, REASON.requestContent)
+      assert.equal((await verify(request)).ok, true)
+    })
+
+    it('makes a request of a task a leaf of the log, and refuses it in another context', async () => {
+      const taskId = randomTaskId()
+      const { request } = await signedRequest({ taskId, seq: 1, step: 'quote' })
+      const claims = readRecord(request.request)
+      assert.deepEqual([claims?.kind, claims?.taskId, claims?.seq, claims?.step], ['request', taskId, 1, 'quote'])
+      assert.equal((await verify(request, { contextId: 'another-context' })).reason, REASON.requestTask)
+      const again = await signedRequest({ taskId, seq: 2, step: 'quote' })
+      const accepted = await verify(again.request, { contextId: taskId })
+      assert.equal(accepted.ok, true, accepted.reason)
+      assert.equal(accepted.claims?.seq, 2)
+      await assert.rejects(signedRequest({ taskId }), /needs its exchange number/)
+    })
+
+    it('refuses another signed record passed off as a request', async () => {
+      const taskId = randomTaskId()
+      const { request } = await signedRequest({ taskId, seq: 1, step: 'quote' })
+      const receipt = await signReceipt(booking.actor, booking.id, request.request)
+      assert.equal((await verify({ ...request, request: receipt })).reason, REASON.requestMissing)
     })
   })
 })
