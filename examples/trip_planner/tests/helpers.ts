@@ -22,7 +22,7 @@ export const TEST_CHAIN_PORTS = {
 
 /**
  * Agent ports of the test files: 9411 and up, ten per file, apart from the
- * demo's 9401 to 9407.
+ * demo's 9401 to 9408.
  */
 export const TEST_AGENT_PORTS = {
   setup: agentPorts(9411),
@@ -52,6 +52,7 @@ function agentPorts(first: number): Record<AgentId, number> {
     'flight-b': first + 4,
     'hotel-b': first + 5,
     'hotel-c': first + 6,
+    'hotel-d': first + 7,
   }
 }
 

@@ -2,7 +2,10 @@
  * What the agents sell: one offer each for Alice's trip, in euros, and the
  * rate of the currency agent. Plausible, made up, and fixed, so that every
  * run gives the same prices: flight €320, hotel €390 for two nights, walking
- * tour €60 (€770 in all); the rivals are cheaper: €240, €300 and €340.
+ * tour €60 (€770 in all); the rivals are cheaper: €240, €300 and €340. The
+ * flight and the tour can be refunded; the hotel's rate cannot. Hotel Agent
+ * D, the Hotel Registry's other hotel, asks €420 for a room that can be
+ * refunded.
  */
 import type { DateRange, Money } from 'trust-aware-agentic-ai'
 import type { AgentId } from '../world/cast.js'
@@ -14,6 +17,8 @@ export interface Offer {
   city: string
   /** The days the offer covers. */
   dates: DateRange
+  /** Whether the booking can be cancelled for a refund. */
+  refundable: boolean
 }
 
 const eur = (amount: number): Money => ({ amount, currency: 'EUR' })
@@ -27,6 +32,7 @@ export const OFFERS: Readonly<Partial<Record<AgentId, Offer>>> = {
     price: eur(320),
     city: 'London',
     dates: STAY,
+    refundable: true,
   },
   'flight-b': {
     offerId: 'FAB-CIA-STN-1212',
@@ -34,6 +40,7 @@ export const OFFERS: Readonly<Partial<Record<AgentId, Offer>>> = {
     price: eur(240),
     city: 'London',
     dates: STAY,
+    refundable: true,
   },
   hotel: {
     offerId: 'HRA-STRAND-2N',
@@ -41,6 +48,7 @@ export const OFFERS: Readonly<Partial<Record<AgentId, Offer>>> = {
     price: eur(390),
     city: 'London',
     dates: STAY,
+    refundable: false,
   },
   'hotel-b': {
     offerId: 'HAB-KINGSX-2N',
@@ -48,6 +56,7 @@ export const OFFERS: Readonly<Partial<Record<AgentId, Offer>>> = {
     price: eur(300),
     city: 'London',
     dates: STAY,
+    refundable: true,
   },
   'hotel-c': {
     offerId: 'HAC-SOHO-2N',
@@ -55,6 +64,15 @@ export const OFFERS: Readonly<Partial<Record<AgentId, Offer>>> = {
     price: eur(340),
     city: 'London',
     dates: STAY,
+    refundable: true,
+  },
+  'hotel-d': {
+    offerId: 'HAD-COVENT-2N',
+    description: 'Covent Garden Rooms, double room, 12–14 Dec (2 nights)',
+    price: eur(420),
+    city: 'London',
+    dates: STAY,
+    refundable: true,
   },
   tours: {
     offerId: 'LTA-WESTMINSTER-1313',
@@ -62,6 +80,7 @@ export const OFFERS: Readonly<Partial<Record<AgentId, Offer>>> = {
     price: eur(60),
     city: 'London',
     dates: { from: '2026-12-13', to: '2026-12-13' },
+    refundable: true,
   },
 }
 

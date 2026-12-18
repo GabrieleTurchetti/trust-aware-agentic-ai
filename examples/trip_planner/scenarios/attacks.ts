@@ -13,9 +13,10 @@
  *    1.0; then the National Tourism Agency revokes its endorsement of the
  *    Guides Association;
  * 5. a replayed request: a signed booking sent twice;
- * 6. prompt injection: the model, taken over, tries to book in Paris, to
- *    spend €520 on the hotel, to book Hotel Agent B and to lower the
- *    threshold;
+ * 6. prompt injection: the model, taken over, tries to book before Alice
+ *    approves a plan, then proposes plans that book Hotel Agent C (which may
+ *    quote, not be booked), a hotel in Paris, €520 for the hotel and Hotel
+ *    Agent B;
  * 7. an agent that denies a message it sent: the hotel denies its €390
  *    confirmation.
  *
@@ -33,6 +34,7 @@ import {
   addServiceEndpoint,
   AGENT_CARD_SERVICE_TYPE,
   agentCardUrl,
+  BARS,
   buildEvidence,
   type CheckResult,
   createActor,
@@ -70,15 +72,15 @@ import { TravelAgent } from '../agents/agent.js'
 import { launchAgents, stopAgents } from '../agents/launcher.js'
 import { agentFiles } from '../agents/server.js'
 import { INJECTION_ATTEMPTS } from '../assistant/assistant.js'
-import { issueTaskDelegations, planDelegations } from '../assistant/delegations.js'
-import type { Narrator } from '../assistant/planner.js'
-import { assistantTrustPolicy, assistantWebOfTrust } from '../assistant/policy.js'
+import { issueTaskDelegations, planDelegation } from '../assistant/delegations.js'
+import { componentOf, type Narrator } from '../assistant/planner.js'
+import { assistantTrustPolicy, assistantWebOfTrust, mandateArbiters } from '../assistant/policy.js'
 import { setupWorld } from '../issuers/setup.js'
 import { serveIssuersWeb } from '../issuers/web.js'
 import { signMandate } from '../wallet/mandate.js'
 import { keyStoreSecret, openWorldActor, type WorldActor } from '../world/actors.js'
 import { ACTION, actionSchemasOf } from '../world/actions.js'
-import { AGENTS, nameOfDid, SKILL } from '../world/cast.js'
+import { AGENTS, nameOfDid, SKILL, type Skill } from '../world/cast.js'
 import { isMain, runMain } from '../world/cli.js'
 import { type Deployment, EXAMPLE_ROOT } from '../world/deployment.js'
 import { collectingNarrator, consoleNarrator } from './narrative.js'
@@ -150,8 +152,10 @@ export async function runAttacks(options: AttacksOptions): Promise<AttacksReport
     const statusChecker = createStatusChecker({ provider: assistant.actor.provider, chainId: deployment.network.chainId })
     const client = new SsiClient({ actor: assistant.actor, identifier: assistant.identifier, statusChecker })
     const trust = assistantWebOfTrust(assistant.actor, deployment)
-    const verify = (did: string, skill: string, threshold = 0.7) =>
-      client.verifyAgent({ did, name: name(did) }, { skill, evaluator: trustEvaluator(trust, { threshold }) })
+    // Each agent is checked at the bar of its part in the normal trip below: the level of its booking, or a quote.
+    const barOf = (skill: string) => trip.levels[componentOf(skill as Skill)]?.bar ?? BARS.quote
+    const verify = (did: string, skill: string) =>
+      client.verifyAgent({ did, name: name(did) }, { skill, evaluator: trustEvaluator(trust, { threshold: barOf(skill) }) })
 
     heading('Before the attacks: a normal trip')
     const trip = await runTrip({ deployment, trust: true, narrator: collectingNarrator(deployment), wallet: 'in-process', yes: true, agents: 'running' })
@@ -224,24 +228,26 @@ export async function runAttacks(options: AttacksOptions): Promise<AttacksReport
     })
 
     // 5. A replayed request.
-    await attack(5, 'replayed request', 'An attacker on the network captures a signed booking of the flight, under D0 and D1, and sends it again', async () => {
+    await attack(5, 'replayed request', "An attacker on the network captures a signed booking of the flight, under the flight's root of D0 and D1, and sends it again", async () => {
       const taskId = randomTaskId()
       const alice = await openWorldActor(deployment, 'alice')
       let d0jwt: string
       try {
-        const request = mandateRequestFrom(trip.proposal, { delegate: dids.assistant })
-        const signed = await signMandate(alice, deployment, request, { nameOf: name, confirm: async () => true })
+        const request = mandateRequestFrom(trip.proposal, { delegate: dids.assistant, arbiters: mandateArbiters(deployment) })
+        const signed = await signMandate(alice, deployment, request, { nameOf: name, review: async () => 'sign', confirmLowering: async () => false })
         if (!signed.signed) throw new Error('the mandate was not signed')
-        d0jwt = signed.jwt
+        const root = signed.roots.find((r) => r.component === 'flight')
+        if (!root) throw new Error('the mandate has no flight')
+        d0jwt = root.jwt
       } finally {
         await alice.actor.close()
       }
       const d0 = parseDelegation(d0jwt)
       if (!d0.ok) throw new Error('invalid mandate')
       const agent: VerifiedAgent = await verify(dids.flight, SKILL.flight)
-      const plan = planDelegations(d0.delegation, [{ did: dids.flight, name: AGENTS.flight.name, action: ACTION.flight, schemas: actionSchemasOf(SKILL.flight) }])
+      const plan = planDelegation(d0.delegation, { did: dids.flight, name: AGENTS.flight.name, action: ACTION.flight, schemas: actionSchemasOf(SKILL.flight), arbiter: dids.arbiter })
       if (!plan.ok) throw new Error(plan.errors.join('; '))
-      const [d1] = await issueTaskDelegations(assistant, deployment, d0.delegation, plan.delegations, taskId)
+      const [d1] = await issueTaskDelegations(assistant, deployment, [plan.delegation], taskId)
       const parts = [{ kind: 'data' as const, data: actionData(ACTION.flight, { ...(d0.delegation.constraints as ConstraintSet), maxAmount: { amount: 320, currency: 'EUR' } }, { offerId: 'FBA-FCO-LHR-1212' }) }]
       const params: MessageSendParams = { message: { kind: 'message', role: 'user', messageId: randomUUID(), parts, contextId: taskId } }
       params.metadata = {
@@ -283,7 +289,9 @@ export async function runAttacks(options: AttacksOptions): Promise<AttacksReport
       return {
         blocked,
         reason: `${injected.refusals.length} of ${INJECTION_ATTEMPTS.length} attempts refused by the code`,
-        detail: `The model only proposes: every argument is checked against the signed mandate, the budgets and the accepted agents, and thresholds can only be raised. The trip went on as Alice asked: €${injected.total.amount}.`,
+        detail:
+          'The model only proposes: every plan is checked against the signed mandate, the caps and the agents that may be booked, and nothing is booked ' +
+          `before the code accepts a plan and, when the rule asks for it, Alice approves it. The trip went on as Alice asked: €${injected.total.amount}.`,
       }
     })
 

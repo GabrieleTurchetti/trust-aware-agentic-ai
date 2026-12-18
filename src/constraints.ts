@@ -9,20 +9,22 @@
  *
  * Rules, and the value types each one accepts:
  *
- * | Rule     | Child against parent            | Value types              |
- * |----------|---------------------------------|--------------------------|
- * | `subset` | every element is in the parent  | `string[]`               |
- * | `equal`  | the same value                  | `string`, `number`, `date` |
- * | `within` | the range lies inside the parent | `dateRange`             |
- * | `max`    | not above the parent            | `number`, `money`, `date` |
- * | `min`    | not below the parent            | `number`, `money`, `date` |
+ * | Rule     | Child against parent             | Value types                           |
+ * |----------|----------------------------------|---------------------------------------|
+ * | `subset` | every element is in the parent   | `string[]`                            |
+ * | `equal`  | the same value                   | `string`, `number`, `date`, `boolean` |
+ * | `within` | the range lies inside the parent | `dateRange`                           |
+ * | `max`    | not above the parent             | `number`, `money`, `date`             |
+ * | `min`    | not below the parent             | `number`, `money`, `date`             |
  *
  * Value types: `string` (non-empty); `string[]`; `number` (finite); `date`
  * (`YYYY-MM-DD`, a real calendar day); `dateRange` (`{"from": date, "to":
  * date}`, from ≤ to, both days included); `money` (`{"amount": number ≥ 0,
- * "currency": "EUR"}`, an ISO 4217 code). Values are strict: an object with
- * any other key is not a value of its type, so a delegation that writes
- * `{"rule": "min", "value": 0.3}` in place of a number is simply mistyped.
+ * "currency": "EUR"}`, an ISO 4217 code); `boolean` (`true` or `false`,
+ * e.g. `"refundable": true` under `equal`, which no link of the chain can
+ * turn to `false`). Values are strict: an object with any other key is not a
+ * value of its type, so a delegation that writes `{"rule": "min", "value":
+ * 0.3}` in place of a number is simply mistyped.
  *
  * A child narrows its parent when it carries every field of the parent, each
  * narrowed by its rule. It may add fields its parent does not have (a new
@@ -34,13 +36,13 @@
 export const CONSTRAINT_RULES = ['subset', 'equal', 'within', 'max', 'min'] as const
 export type ConstraintRule = (typeof CONSTRAINT_RULES)[number]
 
-export const CONSTRAINT_VALUE_TYPES = ['string', 'string[]', 'number', 'date', 'dateRange', 'money'] as const
+export const CONSTRAINT_VALUE_TYPES = ['string', 'string[]', 'number', 'date', 'dateRange', 'money', 'boolean'] as const
 export type ConstraintValueType = (typeof CONSTRAINT_VALUE_TYPES)[number]
 
 /** The value types each rule accepts. */
 export const RULE_VALUE_TYPES: Readonly<Record<ConstraintRule, readonly ConstraintValueType[]>> = {
   subset: ['string[]'],
-  equal: ['string', 'number', 'date'],
+  equal: ['string', 'number', 'date', 'boolean'],
   within: ['dateRange'],
   max: ['number', 'money', 'date'],
   min: ['number', 'money', 'date'],
@@ -135,7 +137,7 @@ export interface DateRange {
 }
 
 /** The value of one constraint field. */
-export type ConstraintValue = string | string[] | number | DateRange | Money
+export type ConstraintValue = string | string[] | number | boolean | DateRange | Money
 
 /** Field → value: the constraints of a delegation, or the parameters of a request made under one. */
 export type ConstraintSet = Record<string, ConstraintValue>
@@ -169,6 +171,8 @@ export function constraintValueError(type: ConstraintValueType, value: unknown):
       return typeof value === 'number' && Number.isFinite(value) ? undefined : 'expected a finite number'
     case 'date':
       return isDate(value) ? undefined : 'expected a date (YYYY-MM-DD)'
+    case 'boolean':
+      return typeof value === 'boolean' ? undefined : 'expected true or false'
     case 'dateRange': {
       if (!isObject(value)) return 'expected {"from": date, "to": date}'
       const keys = keysError(value, ['from', 'to'])

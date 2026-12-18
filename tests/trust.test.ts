@@ -1,18 +1,21 @@
 /**
- * The Web of Trust without a chain: paths, scores, thresholds and the
- * behaviour factor. The graph is the one of the trip planner.
+ * The Web of Trust without a chain: paths, scores, and what rulings do to an
+ * agent's score against the bars (risk.test.ts). The graph is the one of the
+ * trip planner.
  */
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
 import {
-  behaviourFactor,
+  agentScoreAfterRulings,
+  BARS,
   combinePathScores,
-  DEFAULT_TRUST_THRESHOLDS,
   describeTrustPath,
   independentTrustPaths,
-  raiseThresholds,
-  thresholdFor,
+  RULING_WINDOW_MS,
+  rulingFactor,
+  SKILL_CREDENTIAL_VALIDITY_MS,
   type TrustEdge,
+  W_AGENT,
 } from 'trust-aware-agentic-ai'
 
 const HOTEL = 'hotel-booking'
@@ -138,48 +141,34 @@ describe('independent paths', () => {
   })
 })
 
-describe('thresholds by risk', () => {
-  const euro = (amount: number) => ({ amount, currency: 'EUR' })
-
-  it('asks 0.5 for quotes, 0.7 for bookings and 0.85 for bookings above €500', () => {
-    assert.deepEqual(thresholdFor(DEFAULT_TRUST_THRESHOLDS, { kind: 'quote' }), { threshold: 0.5, level: 'quote' })
-    assert.deepEqual(thresholdFor(DEFAULT_TRUST_THRESHOLDS, { kind: 'booking', amount: euro(450) }), { threshold: 0.7, level: 'booking' })
-    assert.deepEqual(thresholdFor(DEFAULT_TRUST_THRESHOLDS, { kind: 'booking', amount: euro(500) }), { threshold: 0.7, level: 'booking' })
-    assert.deepEqual(thresholdFor(DEFAULT_TRUST_THRESHOLDS, { kind: 'booking', amount: euro(500.01) }), { threshold: 0.85, level: 'high value' })
+describe('rulings in the agent score', () => {
+  it('weigh 0.5: one ruling by a fully trusted arbiter halves the score', () => {
+    assert.equal(W_AGENT, 0.5)
+    assert.deepEqual([1, 0.6, 0].map(rulingFactor), [0.5, 0.7, 1])
+    assert.throws(() => rulingFactor(1.2), /between 0 and 1/)
+    assert.throws(() => rulingFactor(Number.NaN), /between 0 and 1/)
   })
 
-  it('treats an amount in another currency as high value', () => {
-    assert.equal(thresholdFor(DEFAULT_TRUST_THRESHOLDS, { kind: 'booking', amount: { amount: 10, currency: 'GBP' } }).level, 'high value')
+  it('apply once, to the positive score: 0.90 → 0.45 (t = 1), 0.63 (t = 0.6), 0.225 (two rulings), unchanged (t = 0)', () => {
+    assert.equal(agentScoreAfterRulings(0.9, []), 0.9)
+    assert.equal(agentScoreAfterRulings(0.9, [1]), 0.45)
+    assert.equal(agentScoreAfterRulings(0.9, [0.6]), 0.63)
+    assert.equal(agentScoreAfterRulings(0.9, [1, 1]), 0.225)
+    assert.equal(agentScoreAfterRulings(0.9, [0]), 0.9)
+    assert.equal(agentScoreAfterRulings(0, [1]), 0)
+    assert.throws(() => agentScoreAfterRulings(0.9, [-0.1]), /between 0 and 1/)
   })
 
-  it('lets a policy raise the thresholds and never lower them', () => {
-    const raised = raiseThresholds(DEFAULT_TRUST_THRESHOLDS, { quote: 0.3, booking: 0.8, highValueAbove: euro(300) })
-    assert.deepEqual(raised, { quote: 0.5, booking: 0.8, highValue: 0.85, highValueAbove: euro(300) })
-    assert.deepEqual(raiseThresholds(DEFAULT_TRUST_THRESHOLDS, { highValue: 0.5, highValueAbove: euro(800) }), DEFAULT_TRUST_THRESHOLDS)
-    assert.deepEqual(
-      raiseThresholds(DEFAULT_TRUST_THRESHOLDS, { highValueAbove: { amount: 1, currency: 'GBP' } }).highValueAbove,
-      DEFAULT_TRUST_THRESHOLDS.highValueAbove,
-    )
-  })
-})
-
-describe('behaviour factor', () => {
-  const DAY = 24 * 3600 * 1000
-  const now = Date.UTC(2026, 11, 20)
-
-  it('halves for every dispute proven in the last 365 days', () => {
-    assert.equal(behaviourFactor([], undefined, now), 1)
-    assert.equal(behaviourFactor([now - 10 * DAY], undefined, now), 0.5)
-    assert.equal(behaviourFactor([now - 10 * DAY, now - 100 * DAY], undefined, now), 0.25)
+  it('keep even an agent certified by an anchor out of every booking after one ruling: 1 − W_AGENT < BARS.low', () => {
+    assert.ok(1 - W_AGENT < BARS.low, `${1 - W_AGENT} < ${BARS.low}`)
+    const anchored = agentScoreAfterRulings(1, [1])
+    assert.ok(anchored < BARS.low && anchored >= BARS.quote, 'it may still quote')
+    assert.ok(agentScoreAfterRulings(1, [1, 1]) < BARS.quote, 'two rulings keep it out of quotes too')
+    assert.ok(agentScoreAfterRulings(0.9, [1]) < BARS.quote, "the trip planner's hotel, 0.45, gives no quote either")
   })
 
-  it('forgets disputes older than the window, which is configurable', () => {
-    assert.equal(behaviourFactor([now - 400 * DAY], undefined, now), 1)
-    assert.equal(behaviourFactor([now - 400 * DAY], { factor: 0.5, windowDays: 730 }, now), 0.5)
-    assert.equal(behaviourFactor([now + DAY], undefined, now), 1)
-  })
-
-  it('gives the hotel of the trip planner 0.90 × 0.5 = 0.45 after one proven dispute', () => {
-    assert.equal(0.9 * behaviourFactor([now - DAY], undefined, now), 0.45)
+  it('count for 365 days, the validity of a skill credential: one constant', () => {
+    assert.equal(RULING_WINDOW_MS, SKILL_CREDENTIAL_VALIDITY_MS)
+    assert.equal(RULING_WINDOW_MS, 365 * 24 * 3600 * 1000)
   })
 })

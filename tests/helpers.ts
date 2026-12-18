@@ -38,6 +38,8 @@ export const TEST_PORTS = {
   trust: 8557,
   delegation: 8558,
   tasklog: 8559,
+  rulings: 8560,
+  agentScore: 8561,
 } as const
 
 /**

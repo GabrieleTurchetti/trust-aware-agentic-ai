@@ -1,24 +1,27 @@
 /**
  * The Web of Trust of the trip planner, as the AI Assistant sees it: the
- * exact scores of every issuer, and the decision on every agent from its
- * presentation, against the threshold of the action it would be asked to do.
+ * exact scores of every issuer, the decision on every agent from its
+ * presentation, against the bar of the booking it would be asked to make in
+ * Alice's mandate (or the quote bar), and the trust in the arbiter.
  */
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import {
+  assessRisk,
+  BARS,
   createPresentation,
   createStatusChecker,
-  DEFAULT_TRUST_THRESHOLDS,
   describeTrustPath,
+  identityAddress,
   type LocalChain,
   randomNonce,
   resolveDidDocument,
   startLocalChain,
-  thresholdFor,
   trustEvaluator,
   verifyPresentation,
   type WebOfTrust,
+  webOfTrustArbiterTrust,
 } from 'trust-aware-agentic-ai'
 import { assistantWebOfTrust } from '../assistant/policy.js'
 import { type IssuersWeb, serveIssuersWeb } from '../issuers/web.js'
@@ -38,12 +41,19 @@ import {
 } from '../world/cast.js'
 import { TEST_AGENT_PORTS, TEST_CHAIN_PORTS, TEST_ISSUERS_WEB_PORTS, tempDir } from './helpers.js'
 
-/** What each agent would be asked to do, as in the trip: quotes for the currency agent, bookings within the budgets for the others. */
-const RISK = {
-  [SKILL.flight]: { kind: 'booking', amount: { amount: 350, currency: 'EUR' } },
-  [SKILL.hotel]: { kind: 'booking', amount: { amount: 450, currency: 'EUR' } },
-  [SKILL.tour]: { kind: 'booking', amount: { amount: 80, currency: 'EUR' } },
-  [SKILL.currency]: { kind: 'quote' },
+const eur = (amount: number) => ({ amount, currency: 'EUR' })
+
+/**
+ * The bar each agent faces in the trip: the level the rule gives its booking
+ * in Alice's mandate (a refundable flight up to €350, a hotel up to €450 that
+ * may be non-refundable, a refundable tour up to €80), or the quote bar for
+ * the currency agent.
+ */
+const BAR = {
+  [SKILL.flight]: BARS[assessRisk({ amount: eur(350), nonRefundableAllowed: false, context: [] }).level],
+  [SKILL.hotel]: BARS[assessRisk({ amount: eur(450), nonRefundableAllowed: true, context: [] }).level],
+  [SKILL.tour]: BARS[assessRisk({ amount: eur(80), nonRefundableAllowed: false, context: [] }).level],
+  [SKILL.currency]: BARS.quote,
 } as const
 
 describe("the trip planner's Web of Trust", { timeout: 180_000 }, () => {
@@ -105,7 +115,20 @@ describe("the trip planner's Web of Trust", { timeout: 180_000 }, () => {
     ])
   })
 
-  it('decides on every agent from its presentation: four accepted, three rivals rejected for the expected reasons', async () => {
+  it('trusts the Consumer Arbitration Board t = 1: its credential, at its CredentialList service, is from an anchor for arbitration', async () => {
+    const statusChecker = createStatusChecker({ provider: assistant.actor.provider, chainId: world.deployment.network.chainId })
+    const arbiterTrust = webOfTrustArbiterTrust(assistant.actor, { web: trust, statusChecker })
+    const { dids } = world.deployment
+    const byDid = await arbiterTrust(dids.arbiter)
+    assert.deepEqual([byDid.t, byDid.issuer, byDid.credential], [1, dids.cpa, world.deployment.arbiterCredential.hash])
+    // From the address alone, as a ruling record gives it.
+    assert.equal((await arbiterTrust(identityAddress(dids.arbiter))).t, 1)
+    // Any other actor of the world holds no arbitration credential.
+    assert.deepEqual(await arbiterTrust(dids.hotel), { arbiter: identityAddress(dids.hotel), t: 0, reason: 'no arbitration credential listed' })
+  })
+
+  it('decides on every agent from its presentation, at the bar of its booking: five accepted, three rivals rejected for the expected reasons', async () => {
+    assert.deepEqual(BAR, { [SKILL.flight]: 0.7, [SKILL.hotel]: 0.8, [SKILL.tour]: 0.6, [SKILL.currency]: 0.5 })
     const statusChecker = createStatusChecker({ provider: assistant.actor.provider, chainId: world.deployment.network.chainId })
     const decisions: Record<string, { accepted: boolean; reason: string; score?: number }> = {}
     for (const id of AGENT_IDS) {
@@ -121,12 +144,11 @@ describe("the trip planner's Web of Trust", { timeout: 180_000 }, () => {
           verifier: assistant.identifier.did,
         })
         const { skill } = AGENTS[id as AgentId]
-        const { threshold } = thresholdFor(DEFAULT_TRUST_THRESHOLDS, RISK[skill])
         const result = await verifyPresentation(assistant.actor, presentation, {
           challenge: nonce,
           skill,
           statusChecker,
-          evaluator: trustEvaluator(trust, { threshold }),
+          evaluator: trustEvaluator(trust, { threshold: BAR[skill] }),
         })
         const score = result.details?.score
         decisions[id] = { accepted: result.ok, reason: result.reason, ...(typeof score === 'number' ? { score } : {}) }

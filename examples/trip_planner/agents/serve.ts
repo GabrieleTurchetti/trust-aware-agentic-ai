@@ -4,7 +4,7 @@
  *
  *   tsx agents/serve.ts <agent> [--data <folder>] [--no-trust]
  *
- * The launcher (agents/launcher.ts) starts the seven agents this way for
+ * The launcher (agents/launcher.ts) starts the eight agents this way for
  * `npm run trip:run` and `npm run trip:baseline`. The process opens the
  * agent's own Veramo agent (its key and its credential) from the data folder
  * and serves it; it never sees another actor's key.

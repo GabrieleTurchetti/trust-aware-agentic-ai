@@ -9,15 +9,11 @@ import {
   type ConstraintValueType,
   constraintSetErrors,
   constraintValueError,
-  DEFAULT_TRUST_THRESHOLDS,
   formatMoney,
   narrowingError,
   narrowingErrors,
   RULE_VALUE_TYPES,
   siblingBudgetErrors,
-  TRUST_THRESHOLD_CONSTRAINTS,
-  trustThresholdConstraints,
-  trustThresholdsOf,
   validateActionSchemas,
 } from 'trust-aware-agentic-ai'
 
@@ -30,8 +26,7 @@ const HOTEL_RESERVE = {
       city: { rule: 'equal', type: 'string' },
       dates: { rule: 'within', type: 'dateRange' },
       maxAmount: { rule: 'max', type: 'money' },
-      highValueAbove: { rule: 'max', type: 'money' },
-      minTrustBooking: { rule: 'min', type: 'number' },
+      refundable: { rule: 'equal', type: 'boolean' },
     },
   },
 }
@@ -42,9 +37,9 @@ const errorsOf = (value: unknown) => {
 }
 
 describe('the constraint vocabulary', () => {
-  it('has five rules and six value types', () => {
+  it('has five rules and seven value types', () => {
     assert.deepEqual([...CONSTRAINT_RULES], ['subset', 'equal', 'within', 'max', 'min'])
-    assert.deepEqual([...CONSTRAINT_VALUE_TYPES], ['string', 'string[]', 'number', 'date', 'dateRange', 'money'])
+    assert.deepEqual([...CONSTRAINT_VALUE_TYPES], ['string', 'string[]', 'number', 'date', 'dateRange', 'money', 'boolean'])
   })
 
   it('accepts a schema built from the vocabulary', () => {
@@ -96,21 +91,21 @@ const TRIP: ActionSchema = {
     city: { rule: 'equal', type: 'string' },
     dates: { rule: 'within', type: 'dateRange' },
     maxAmount: { rule: 'max', type: 'money' },
-    ...TRUST_THRESHOLD_CONSTRAINTS,
+    refundable: { rule: 'equal', type: 'boolean' },
     room: { rule: 'equal', type: 'string' },
   },
 }
 
-/** Alice's mandate, D0. */
+/** Alice's mandate, D0: refundable bookings only. */
 const D0 = {
   traveller: 'Alice',
   city: 'London',
   dates: { from: '2026-12-12', to: '2026-12-14' },
   maxAmount: eur(1000),
-  ...trustThresholdConstraints(DEFAULT_TRUST_THRESHOLDS),
+  refundable: true,
 }
 
-/** The hotel's delegation, D1: €450, same thresholds. */
+/** The hotel's delegation, D1: €450, still refundable. */
 const D1 = { ...D0, maxAmount: eur(450) }
 
 describe('constraint values', () => {
@@ -141,6 +136,10 @@ describe('constraint values', () => {
     ['money', { amount: 450, currency: 'eur' }, false],
     ['money', { amount: 450, currency: 'EUR', rule: 'min' }, false],
     ['money', 450, false],
+    ['boolean', true, true],
+    ['boolean', false, true],
+    ['boolean', 'true', false],
+    ['boolean', 0, false],
   ]
 
   it('accepts the values of each type and nothing else', () => {
@@ -167,6 +166,8 @@ describe('narrowing, rule by rule', () => {
     [rule('equal', 'number'), 2, 3, /3 differs from the parent's 2/],
     [rule('equal', 'date'), '2026-12-12', '2026-12-12', undefined],
     [rule('equal', 'date'), '2026-12-12', '2026-12-13', /differs/],
+    [rule('equal', 'boolean'), true, true, undefined],
+    [rule('equal', 'boolean'), true, false, /false differs from the parent's true/],
     [rule('within', 'dateRange'), D0.dates, { from: '2026-12-13', to: '2026-12-13' }, undefined],
     [rule('within', 'dateRange'), D0.dates, D0.dates, undefined],
     [rule('within', 'dateRange'), D0.dates, { from: '2026-12-11', to: '2026-12-14' }, /2026-12-11 to 2026-12-14 is not within the parent's 2026-12-12 to 2026-12-14/],
@@ -197,19 +198,15 @@ describe('narrowing, rule by rule', () => {
     }
   })
 
-  it('never lets a link weaken the trust thresholds', () => {
-    const with_ = (field: string, value: unknown) => narrowingErrors(TRIP, D0, { ...D0, [field]: value })
-    assert.deepEqual(with_('highValueAbove', eur(400)), [], 'a lower high-value amount is stricter')
-    assert.match(with_('highValueAbove', eur(600))[0]!, /highValueAbove: €600 is above the parent's €500/)
-    assert.deepEqual(with_('minTrustBooking', 0.8), [], 'a higher minimum is stricter')
-    assert.match(with_('minTrustBooking', 0.3)[0]!, /minTrustBooking: 0\.3 is below the parent's 0\.7/)
-    assert.match(with_('minTrustHighValue', 0.5)[0]!, /minTrustHighValue: 0\.5 is below the parent's 0\.85/)
-    assert.match(with_('minTrustQuote', 0)[0]!, /minTrustQuote: 0 is below the parent's 0\.5/)
-  })
-
-  it('reads the thresholds back from the constraints', () => {
-    assert.deepEqual(trustThresholdsOf(D0), DEFAULT_TRUST_THRESHOLDS)
-    assert.deepEqual(trustThresholdsOf({ minTrustBooking: 0.9, minTrustQuote: 'high' }), { booking: 0.9 })
+  it('never lets a link turn a refundable booking into one that cannot be refunded', () => {
+    assert.deepEqual(narrowingErrors(TRIP, D0, D1), [])
+    assert.deepEqual(narrowingErrors(TRIP, D0, { ...D1, refundable: false }), ["refundable: false differs from the parent's true"])
+    const { refundable: _refundable, ...unconstrained } = D1
+    assert.deepEqual(narrowingErrors(TRIP, D0, unconstrained), ['drops the constraint "refundable"'])
+    // Where the parent allows both, a link may still require a refund.
+    const { refundable: _either, ...either } = D0
+    assert.deepEqual(narrowingErrors(TRIP, either, { ...either, refundable: true }), [])
+    assert.deepEqual(narrowingErrors(TRIP, either, { ...either, refundable: false }), [])
   })
 })
 
@@ -217,7 +214,7 @@ describe('narrowing a constraint set', () => {
   it("accepts the hotel's delegation under Alice's mandate, and new constraints", () => {
     assert.deepEqual(narrowingErrors(TRIP, D0, D1), [])
     assert.deepEqual(narrowingErrors(TRIP, D0, { ...D1, room: 'double' }), [])
-    assert.deepEqual(narrowingErrors(TRIP, D0, { ...D1, dates: { from: '2026-12-12', to: '2026-12-14' }, minTrustBooking: 0.75 }), [])
+    assert.deepEqual(narrowingErrors(TRIP, D0, { ...D1, dates: { from: '2026-12-13', to: '2026-12-14' }, room: 'single' }), [])
   })
 
   it('refuses a child that drops a constraint of its parent', () => {
@@ -239,8 +236,8 @@ describe('narrowing a constraint set', () => {
     // The delegator tries to turn the maximum into a minimum, or to lower a minimum with a rule of its own.
     const relabelled = { ...D1, maxAmount: { amount: 5000, currency: 'EUR', rule: 'min' } }
     assert.deepEqual(narrowingErrors(TRIP, D0, relabelled), ['maxAmount: unexpected key "rule"'])
-    const smuggled = { ...D1, minTrustBooking: { rule: 'max', value: 0.3 } }
-    assert.deepEqual(narrowingErrors(TRIP, D0, smuggled), ['minTrustBooking: expected a finite number'])
+    const smuggled = { ...D1, refundable: { rule: 'equal', value: false } }
+    assert.deepEqual(narrowingErrors(TRIP, D0, smuggled), ['refundable: expected true or false'])
     // The same values narrow, or not, by the verifier's rule.
     const over = { ...D1, maxAmount: eur(1200) }
     assert.match(narrowingErrors(TRIP, D0, over)[0]!, /above/)

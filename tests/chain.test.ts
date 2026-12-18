@@ -1,13 +1,17 @@
 import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { after, before, describe, it } from 'node:test'
 import { Contract, parseEther, Wallet } from 'ethers'
 import {
+  assertLocalChain,
   type ChainSetup,
   fundAddress,
   HARDHAT_ACCOUNT_0,
   HARDHAT_CHAIN_ID,
   NETWORK_NAME,
   readArtifact,
+  RULING_REGISTRY_ABI,
   setupLocalChain,
   startLocalChain,
   STATUS_LIST_ABI,
@@ -52,14 +56,15 @@ describe('local chain', { timeout: 120_000 }, () => {
     })
   })
 
-  it('deploys the DID registry, the status list and the task anchor from account #0', async () => {
+  it('deploys the DID registry, the status list, the task anchor and the ruling registry from account #0', async () => {
     const provider = setup!.deployer.provider!
     assert.equal(setup!.deployer.address, HARDHAT_ACCOUNT_0.address)
-    for (const address of [setup!.registry, setup!.statusList, setup!.taskAnchor]) {
+    const addresses = [setup!.registry, setup!.statusList, setup!.taskAnchor, setup!.rulingRegistry]
+    for (const address of addresses) {
       assert.notEqual(await provider.getCode(address), '0x')
     }
-    assert.equal(new Set([setup!.registry, setup!.statusList, setup!.taskAnchor]).size, 3)
-    for (const name of ['registry', 'statusList', 'taskAnchor'] as const) {
+    assert.equal(new Set(addresses).size, 4)
+    for (const name of ['registry', 'statusList', 'taskAnchor', 'rulingRegistry'] as const) {
       const deployment = setup!.deployments[name]
       assert.equal(deployment.address, setup![name])
       assert.match(deployment.txHash, /^0x[0-9a-f]{64}$/)
@@ -67,12 +72,18 @@ describe('local chain', { timeout: 120_000 }, () => {
     }
   })
 
-  it('binds the status list and the task anchor to the registry', async () => {
+  it('binds the status list, the task anchor and the ruling registry to the registry', async () => {
     const provider = setup!.deployer.provider!
     const statusList = new Contract(setup!.statusList, STATUS_LIST_ABI, provider)
     const taskAnchor = new Contract(setup!.taskAnchor, TASK_ANCHOR_ABI, provider)
+    const rulingRegistry = new Contract(setup!.rulingRegistry, RULING_REGISTRY_ABI, provider)
     assert.equal(await statusList.registry!(), setup!.registry)
     assert.equal(await taskAnchor.registry!(), setup!.registry)
+    assert.equal(await rulingRegistry.registry!(), setup!.registry)
+  })
+
+  it('accepts the local chain for development keys', async () => {
+    await assertLocalChain(RPC_URL)
   })
 
   it('funds an address from the deployer', async () => {
@@ -92,9 +103,26 @@ describe('local chain', { timeout: 120_000 }, () => {
   })
 })
 
+describe('the local-chain check', () => {
+  it('refuses an endpoint that answers another chain id, and lets a silent one pass', async () => {
+    const server = createServer((_request, response) => {
+      response.setHeader('content-type', 'application/json')
+      response.end(JSON.stringify({ jsonrpc: '2.0', id: 1, result: '0x1' }))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    try {
+      const { port } = server.address() as AddressInfo
+      await assert.rejects(assertLocalChain(`http://127.0.0.1:${port}`), /has chain id 1: keys derived from Hardhat's public mnemonic are refused/)
+    } finally {
+      await new Promise((resolve) => server.close(resolve))
+    }
+    await assertLocalChain('http://127.0.0.1:9')
+  })
+})
+
 describe('contract artifacts', () => {
-  it('reads the compiled StatusList and TaskAnchor contracts', () => {
-    for (const name of ['StatusList', 'TaskAnchor']) {
+  it('reads the compiled StatusList, TaskAnchor and RulingRegistry contracts', () => {
+    for (const name of ['StatusList', 'TaskAnchor', 'RulingRegistry']) {
       const { abi, bytecode } = readArtifact(name)
       assert.ok(abi.length > 0)
       assert.match(bytecode, /^0x[0-9a-f]+$/)

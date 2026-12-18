@@ -62,11 +62,11 @@ describe('the evaluation and the attacks', { timeout: 400_000 }, () => {
 
     it('compares the trips with and without the trust layer', () => {
       const { trust, baseline } = evaluation.report.trips
-      assert.equal(trust.messages.mean, 22)
-      assert.equal(baseline.messages.mean, 10)
+      assert.equal(trust.messages.mean, 29)
+      assert.equal(baseline.messages.mean, 11)
       assert.deepEqual([trust.total, baseline.total], [[770], [600]])
       assert.ok(trust.requests.booking && baseline.requests.booking)
-      assert.ok(evaluation.report.verification.presentationMs.n === 7 && evaluation.report.verification.delegationChainMs.n === 3)
+      assert.ok(evaluation.report.verification.presentationMs.n === 8 && evaluation.report.verification.delegationChainMs.n === 3)
     })
 
     it('measures scoring, proof sizes and gas', () => {
@@ -75,7 +75,9 @@ describe('the evaluation and the attacks', { timeout: 400_000 }, () => {
       assert.equal(scoring.verified[0]!.issuers, 4)
       assert.ok(scoring.verified[0]!.score > 0)
       assert.deepEqual(proofs.map((p) => [p.leaves, p.hashes, p.bytes]), [1, 2, 3, 4, 5, 6].map((e) => [2 ** e, e, 32 * e]))
-      assert.deepEqual(tripProof, { conversationLeaves: 8, taskLeaves: 15, hashes: 7 })
+      // 24 leaves in the task: the 4 roots of the mandate, 8 decisions, Alice's 3 approvals, 3 D1s and 6 conversation roots.
+      // The hotel's conversation root sorts by its seq (3) among the first 16 leaves: 3 hashes in the conversation, 4 + 1 in the task.
+      assert.deepEqual(tripProof, { conversationLeaves: 8, taskLeaves: 24, hashes: 8 })
       for (const label of ['deploy ERC-1056 registry', 'deploy StatusList', 'deploy TaskAnchor', 'revocation', 'anchor of a task root']) {
         assert.ok(gas.some((g) => g.transaction.startsWith(label) && g.gas > 0), label)
       }
@@ -107,7 +109,7 @@ describe('the evaluation and the attacks', { timeout: 400_000 }, () => {
       assert.equal(reason(3), REASON.noTrustPath)
       assert.equal(reason(4), 'score at most 0.9, then 0')
       assert.equal(reason(5), REASON.nonceReplayed)
-      assert.equal(reason(6), '4 of 4 attempts refused by the code')
+      assert.equal(reason(6), '5 of 5 attempts refused by the code')
       assert.match(reason(7), new RegExp(`^${REASON.evidenceVerified}`))
     })
 

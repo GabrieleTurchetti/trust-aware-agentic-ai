@@ -17,17 +17,15 @@
  * anchor's block itself, and checks every signature with that document. The
  * bundle reveals one payload; the rest of the task appears only as hashes.
  *
- * A ruling is a `DisputeRulingCredential` signed by the arbiter, about the
- * party ruled against. A verifier that trusts the arbiter counts the rulings
- * upheld against an agent in its behaviour factor (trust.ts).
+ * The arbiter's ruling is a `RulingCredential` (rulings.ts). It counts
+ * against an agent only through its record in the `RulingRegistry`,
+ * weighted by the verifier's trust in the arbiter (trust.ts).
  */
-import type { CredentialStatusReference, DIDDocument, VerifiableCredential } from '@veramo/core-types'
-import { decodeCredentialToObject, extractIssuer } from '@veramo/utils'
+import type { DIDDocument } from '@veramo/core-types'
 import { performance } from 'node:perf_hooks'
 import type { Actor } from './actor.js'
 import { readTaskAnchor, type TaskAnchorLocation, type TaskAnchorRecord } from './anchor.js'
 import { verifyCosignature } from './cosign.js'
-import { CREDENTIALS_CONTEXT, credentialJwt, jwtHash } from './credentials.js'
 import type { CheckResult } from './events.js'
 import { resolveDidDocumentAt } from './identity.js'
 import { canonicalJson } from './jws.js'
@@ -44,8 +42,7 @@ import {
   taskTree,
   verifyRecord,
 } from './tasklog.js'
-import { behaviourFactor, type BehaviourPolicy, type BehaviourSource, DEFAULT_BEHAVIOUR_POLICY } from './trust.js'
-import { REASON, type StatusChecker, verifyCredential } from './verification.js'
+import { REASON } from './verification.js'
 
 /** One signed message of a task, proven in the anchored root. */
 export interface EvidenceBundle {
@@ -246,93 +243,5 @@ export async function verifyEvidence(verifier: Actor, bundle: unknown, options: 
     payload: b.payload,
     anchor,
     revealed: { payloads: 1, hashes, conversationLeaves: proof.inner!.size!, taskLeaves: proof.outer!.size! },
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Rulings
-// ---------------------------------------------------------------------------
-
-export const DISPUTE_RULING_CREDENTIAL_TYPE = 'DisputeRulingCredential'
-
-export type RulingOutcome = 'upheld' | 'dismissed'
-
-export interface RulingInput {
-  /** DID of the arbiter; it must be managed by the issuing actor. */
-  issuer: string
-  /** DID of the party the claim is against (the respondent). */
-  subject: string
-  /** DID of the party that made the claim. */
-  claimant: string
-  taskId: string
-  /** `upheld`: the claim is proven against the subject. */
-  outcome: RulingOutcome
-  /** Leaf hash of the message the ruling rests on. */
-  evidence: MerkleHash
-  summary: string
-  issuanceDate?: Date
-  credentialStatus?: CredentialStatusReference
-}
-
-/** Issues a `DisputeRulingCredential` signed by the arbiter's controller key. */
-export async function issueDisputeRuling(arbiter: Actor, input: RulingInput): Promise<VerifiableCredential> {
-  return arbiter.agent.createVerifiableCredential({
-    credential: {
-      '@context': [CREDENTIALS_CONTEXT],
-      type: ['VerifiableCredential', DISPUTE_RULING_CREDENTIAL_TYPE],
-      issuer: { id: input.issuer },
-      issuanceDate: (input.issuanceDate ?? new Date()).toISOString(),
-      credentialSubject: {
-        id: input.subject,
-        claimant: input.claimant,
-        taskId: input.taskId,
-        outcome: input.outcome,
-        evidence: input.evidence,
-        summary: input.summary,
-      },
-      ...(input.credentialStatus ? { credentialStatus: input.credentialStatus } : {}),
-    },
-    proofFormat: 'jwt',
-  })
-}
-
-export interface RulingsBehaviourOptions {
-  /** The rulings the verifier holds. */
-  rulings: () => Promise<Array<VerifiableCredential | string>>
-  /** DIDs of the arbiters the verifier trusts. */
-  arbiters: string[]
-  statusChecker?: StatusChecker
-  policy?: BehaviourPolicy
-  now?: () => number
-}
-
-/**
- * A behaviour source for the trust evaluator: an agent's factor counts the
- * rulings upheld against it, signed by a trusted arbiter, valid and not
- * revoked, in the window of the policy.
- */
-export function rulingsBehaviourSource(verifier: Actor, options: RulingsBehaviourOptions): BehaviourSource {
-  return async (agent) => {
-    const counted: Array<{ id: string; issuedAt: number }> = []
-    for (const ruling of await options.rulings()) {
-      const jwt = credentialJwt(ruling)
-      const vc = decodeCredentialToObject(jwt)
-      const types = [vc.type].flat()
-      const subject = vc.credentialSubject as { id?: unknown; outcome?: unknown }
-      if (!types.includes(DISPUTE_RULING_CREDENTIAL_TYPE) || subject.id !== agent || subject.outcome !== 'upheld') continue
-      if (!options.arbiters.includes(extractIssuer(vc, { removeParameters: true }))) continue
-      const check = await verifyCredential(verifier, jwt, options.statusChecker ? { statusChecker: options.statusChecker } : {})
-      if (!check.ok) continue
-      counted.push({ id: jwtHash(jwt), issuedAt: Date.parse(String(vc.issuanceDate)) })
-    }
-    const now = (options.now ?? Date.now)()
-    return {
-      factor: behaviourFactor(
-        counted.map((r) => r.issuedAt),
-        options.policy ?? DEFAULT_BEHAVIOUR_POLICY,
-        now,
-      ),
-      rulings: counted,
-    }
   }
 }

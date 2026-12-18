@@ -15,11 +15,18 @@ An Agent Card is a self-declaration: nothing in A2A proves that an agent is who 
 
 1. **Identity.** Every agent has a DID. Its card names the DID and is signed with a key of that DID, and the DID document points back to the card.
 2. **Mutual verification.** The client challenges the server, which presents its credentials in a Verifiable Presentation signed over the client's nonce. The client's requests are signed over a nonce of the server.
-3. **Trust in issuers.** A valid credential is not enough: each verifier scores the credential's issuer in its own Web of Trust, from its own anchors, and compares the score with the threshold of the action at stake.
+3. **Trust in issuers.** A valid credential is not enough: each verifier scores the credential's issuer in its own Web of Trust, from its own anchors, and compares the score with the bar of the action's level of risk.
 4. **Delegation chains.** A request to act for a person carries a chain of delegation credentials from that person (the principal), each one narrowing the one before it under the rules the server publishes.
 5. **A signed, anchored log.** Every message of a task is a signed leaf. Both sides of a conversation keep the same Merkle tree, each server signs its root, the client builds the task tree, the servers co-sign its root and the client anchors it on-chain. One message can later be proven to a third party (an arbiter) without revealing anything else.
+6. **Arbiters and rulings.** The principal's mandate lists the arbiters it accepts for disputes, and an agent's card lists the arbiters the agent accepts. A ruling against an agent is a credential whose record is published on-chain. The record lowers the agent's score for every verifier that trusts the arbiter.
 
-The design rule is that a language model may propose, but every check is code. Nothing in this extension depends on a model, and nothing a model writes can skip a check.
+The design rule: **the model reads the context, the rule decides.**
+
+- A language model may extract facts from the principal's words.
+- Deterministic code computes the levels of risk, the bars, the scores and every security decision.
+- Nothing that can loosen security comes from natural language. A restriction may, after the principal confirms it.
+
+Nothing in this extension depends on a model, and nothing a model writes can skip a check.
 
 ## 2. Conventions
 
@@ -36,7 +43,10 @@ The design rule is that a language model may propose, but every check is code. N
 
 ## 3. URI and versioning
 
-The extension URI identifies the extension in the Agent Card (`capabilities.extensions[].uri`), in the activation header, and as the key of its messages in the A2A `metadata`. It ends in `/v1`. A version that is not backward compatible gets a new URI ending in `/v2`; additions that old implementations can ignore keep the URI.
+The extension URI identifies the extension in the Agent Card (`capabilities.extensions[].uri`), in the activation header, and as the key of its messages in the A2A `metadata`. It ends in `/v1`. Once this document leaves draft status, a version that is not backward compatible gets a new URI ending in `/v2`, while additions that old implementations can ignore keep the URI. While it is a draft, the URI stays `/v1`. This revision of the draft replaces two parts of the previous one:
+
+- the trust-threshold constraints are replaced by levels of risk;
+- the `DisputeRulingCredential` is replaced by the `RulingCredential` and its on-chain record.
 
 ## 4. Declaration in the Agent Card
 
@@ -65,13 +75,13 @@ The extension URI identifies the extension in the Agent Card (`capabilities.exte
           "city": { "rule": "equal", "type": "string" },
           "dates": { "rule": "within", "type": "dateRange" },
           "maxAmount": { "rule": "max", "type": "money" },
-          "highValueAbove": { "rule": "max", "type": "money" },
-          "minTrustQuote": { "rule": "min", "type": "number" },
-          "minTrustBooking": { "rule": "min", "type": "number" },
-          "minTrustHighValue": { "rule": "min", "type": "number" }
+          "refundable": { "rule": "equal", "type": "boolean" },
+          "offerId": { "rule": "equal", "type": "string" },
+          "agent": { "rule": "equal", "type": "string" }
         }
       }
-    }
+    },
+    "acceptedArbiters": ["did:ethr:development:0x03…"]
   }
 }
 ```
@@ -83,6 +93,7 @@ The extension URI identifies the extension in the Agent Card (`capabilities.exte
 | `attestedSkills` | yes | The skills of the card for which the agent presents credentials. |
 | `callerRequirements` | no | What the agent requires from its callers: `signedRequests` (boolean); `delegatedActions`, the actions it executes only under a delegation chain; `delegationFormats`; `maxDelegationDepth`, the longest chain it accepts, root included (a positive integer). |
 | `actions` | no | The schema of each action: for each constraint field, the rule that narrows it and the type of its value, from the vocabulary of [section 8](#8-constraint-vocabulary). Every delegated action MUST have a schema. |
+| `acceptedArbiters` | no | The DIDs of the arbiters the agent accepts for disputes about its delegated actions, without repetitions. A server that declares them accepts a chain only if the chain's last delegation names one of them, and the chain's root lists that arbiter too ([section 10](#10-delegation-chains)). |
 
 The params are strict: an unknown key, a malformed action id (dotted lower-case names, e.g. `flight.book`), a malformed field name (camelCase), an unknown rule or type, or a rule applied to a type it does not accept make the card invalid. `required: true` means the agent refuses every request that does not activate the extension. An agent served without the trust layer declares the extension with `required: false` and does not sign its card.
 
@@ -158,7 +169,7 @@ See [section 12](#12-co-signing-and-anchoring).
 
 ### 6.5 What the agent receives
 
-Once a request is verified, the server passes it to the agent under the URI as `{"type": "verified-request", "caller", "nonce"}`, with, for a request of a task, `taskId`, `seq` and `step`, and for a delegated action, `action`, `constraints`, `principal`, `delegations` (the hashes of the chain, root first) and `reservation` (`{id, amount}`). This entry is written by the server only.
+Once a request is verified, the server passes it to the agent under the URI as `{"type": "verified-request", "caller", "nonce"}`, with, for a request of a task, `taskId`, `seq` and `step`, and for a delegated action, `action`, `constraints`, `principal`, `delegations` (the hashes of the chain, root first), `reservation` (`{id, amount}`) and, when the server declares `acceptedArbiters`, `arbiter` (the DID of the arbiter the chain names). This entry is written by the server only.
 
 ## 7. Credentials
 
@@ -202,27 +213,42 @@ The issuer is the endorser. `scope` is a non-empty list of skills; `weight` is i
   "actions": ["hotel.reserve"],
   "constraints": { "city": "London", "maxAmount": { "amount": 450, "currency": "EUR" } },
   "parent": "<hash of the parent delegation's JWT>",
-  "taskId": "<task id>"
+  "taskId": "<task id>",
+  "terms": { "arbiter": "<arbiter DID>" }
 }
 ```
 
 The issuer is the delegator. The root of a chain has no `parent` and is signed by the principal (`issuer` = `onBehalfOf`). Every delegation MUST expire (`exp`); one hour by default, never later than its parent. `taskId` binds the delegation to one task ([section 10](#10-delegation-chains)).
 
-### 7.4 DisputeRulingCredential
+`terms` (optional) is a JSON object of what is not a limit. It is signed with the delegation, but the chain rules do not narrow it, and a verifier MUST NOT read it as constraints. This version defines two terms:
+
+- `arbiters`, in a root: the arbiters the principal accepts for disputes, in its order of preference, each `{"did", "name", "cardUrl"}` (`cardUrl` optional);
+- `arbiter`, in the delegation to an agent: the DID of the arbiter of that engagement, the first of the root's arbiters that the agent accepts.
+
+Applications MAY add terms of their own. The reference example records the facts of each booking and its level of risk in the root (`risk`), and names the root that the principal's approval of a plan narrows (`narrows`).
+
+### 7.4 RulingCredential
 
 ```json
-"type": ["VerifiableCredential", "DisputeRulingCredential"],
+"type": ["VerifiableCredential", "RulingCredential"],
 "credentialSubject": {
-  "id": "<respondent DID>",
-  "claimant": "<claimant DID>",
-  "taskId": "<task id>",
-  "outcome": "upheld",
-  "evidence": "<leaf hash of the disputed message>",
-  "summary": "…"
+  "id": "<agent DID>",
+  "issuer": "<DID of the issuer of the agent's skill credential>",
+  "skill": "hotel-booking",
+  "task": "0x<task commitment>",
+  "agentAtFault": true,
+  "rule": "overcharge-v1",
+  "evidence": { "leaves": ["0x…"], "receipts": ["…"], "anchorBlock": 21 }
 }
 ```
 
-The issuer is the arbiter. `outcome` is `upheld` (the claim is proven against the subject) or `dismissed`.
+The issuer is the arbiter. The subject holds:
+
+- `task`: the commitment keccak256(taskId ‖ salt), with a random 32-byte salt that stays with the evidence. The task id itself is never published.
+- `rule`: the deterministic rule the arbiter applied.
+- `evidence`: by hash, the leaves and receipts the ruling rests on, and the block of the task's anchor at which the arbiter checked the signers' keys.
+
+Nothing about the claimant is in the credential. A ruling counts only through its record in the `RulingRegistry` ([section 13](#13-evidence-and-disputes)).
 
 ## 8. Constraint vocabulary
 
@@ -231,7 +257,7 @@ A delegation carries only values. The rule of each field comes from the verifier
 | Rule | A child narrows its parent when | Value types |
 |---|---|---|
 | `subset` | every element is in the parent | `string[]` |
-| `equal` | it is the same value | `string`, `number`, `date` |
+| `equal` | it is the same value | `string`, `number`, `date`, `boolean` |
 | `within` | the range lies inside the parent's | `dateRange` |
 | `max` | it is not above the parent | `number`, `money`, `date` |
 | `min` | it is not below the parent | `number`, `money`, `date` |
@@ -244,12 +270,13 @@ A delegation carries only values. The rule of each field comes from the verifier
 | `date` | `YYYY-MM-DD`, a real calendar day |
 | `dateRange` | `{"from": date, "to": date}`, from ≤ to, both days included |
 | `money` | `{"amount": number ≥ 0, "currency": "EUR"}`, an ISO 4217 code; amounts compare only in the same currency |
+| `boolean` | `true` or `false` |
 
 Values are strict: an object with any other key is not a value of its type, so `{"rule": "min", "value": 0.3}` in place of a number is a type error.
 
 A child narrows its parent when it carries every field of the parent, each narrowed by its rule. It MAY add fields of its own, provided the verifier's schema declares them. A field the schema does not declare MUST be refused, in the child or in any ancestor: a constraint the verifier does not understand cannot be enforced. The constraints of a delegation apply to every action it lists, so a mandate for several actions uses fields that the schemas of all of them declare.
 
-**Trust thresholds.** A principal's trust thresholds travel as four constraints: `highValueAbove` (`max`, `money`), `minTrustQuote`, `minTrustBooking` and `minTrustHighValue` (`min`, `number`). No link can therefore lower a threshold or raise the high-value amount.
+**No trust in constraints.** The bar an agent must clear is not a constraint. It follows from the action's level of risk ([section 9](#9-web-of-trust)), which the principal's mandate records in its signed terms. A constraint can therefore only restrict what is done (who, where, when, for how much, which offer, which agent), never how much trust it needs.
 
 ## 9. Web of Trust
 
@@ -270,9 +297,31 @@ Each verifier has its own policy: its anchors (issuers it trusts directly, each 
 
 So the paths through the same issuer count once. The score is rounded to 6 decimals and returned with the paths used.
 
-**Behaviour factor.** The agent's score is the issuer's score times 0.5ⁿ, where n counts the `DisputeRulingCredential`s upheld against the agent, valid and not revoked, signed by an arbiter the verifier trusts, in the last 365 days (both configurable).
+**Rulings.** The agent's score is the issuer's score times Π(1 − 0.5·t), over the records of the `RulingRegistry` ([section 13](#13-evidence-and-disputes)) against the agent for the skill that:
 
-**Thresholds.** By the risk of the action: quotes (spending nothing) 0.5, bookings 0.7, bookings above €500 0.85. An amount in another currency than the high-value amount counts as high value. A verifier's thresholds are the stricter of its own policy and the principal's mandate: they can be raised, never lowered. A fixed list of trusted issuers is the policy with anchors and no endorsements.
+- found the agent at fault;
+- are not revoked;
+- are at most 365 days old, the validity of a skill credential.
+
+t ∈ [0, 1] is the verifier's trust in the record's arbiter. The arbiter lists its arbitration credentials at the `CredentialList` service of its DID document ([section 13](#13-evidence-and-disputes)). t is the highest score, for the skill `arbitration`, that the verifier's own Web of Trust gives to the issuer of one of them. t is 0 when no listed credential verifies or has a trust path, and the ruling then changes nothing. The positive score comes first, then the rulings, once. Rulings never lower an issuer's score, nor the scores of its other agents: an issuer answers for its agents through its endorsers, who can read the registry and withdraw their endorsements. A verifier reads the records again at each decision.
+
+**Levels of risk and bars.** The agent's score must reach the bar of the action. A quote, which spends nothing, has the bar 0.5. A booking has a level of risk, which a fixed rule computes from its facts:
+
+| Fact | Points |
+|---|---|
+| its amount, the most it may cost, in euros: up to €100 | 0 |
+| up to €500 | 1 |
+| above €500 | 2 |
+| it may be non-refundable | +1 |
+| a context factor: last-minute, or for another person | +1 |
+
+0 points is low risk, 1 medium and 2 or more high, with the bars 0.6, 0.7 and 0.8. Each bar is 0.85ʰ rounded down to one decimal: h is how many strong endorsements (weight 0.85) may stand between an anchor and the agent's issuer, 4 for a quote, then 3, 2 and 1 for a low, medium and high booking.
+
+- When one agent takes several bookings of a task, each is assessed on the sum of their amounts.
+- The principal MAY raise a level. It MAY lower a level only after an explicit warning, and a lowering holds only for the level it was confirmed for.
+- The reference implementation records the facts, the points, the levels and the principal's change in the signed terms of the root of each booking (`risk`). The delegate and the principal's wallet thus compute the same level.
+
+A fixed list of trusted issuers is the policy with anchors and no endorsements.
 
 ## 10. Delegation chains
 
@@ -285,11 +334,21 @@ A server that executes a delegated action MUST, before the agent runs, verify th
 5. the last delegation names a task, and every link that names one is used in that task: the request's `taskId` and its A2A `contextId` are that task;
 6. the server executes the action; every link's constraints are declared by the server's schema and well typed; every link narrows the one before it: actions among the parent's, an expiry no later, constraints narrowed by the rules;
 7. the action is among those of the last delegation, and the request's constraints narrow that delegation's;
-8. no link is revoked.
+8. if the server declares `acceptedArbiters`: the last delegation names an arbiter (`terms.arbiter`), the root lists it (`terms.arbiters`), and the server accepts it;
+9. no link is revoked.
 
 **Spending.** Spending is cumulative. The server records what it spent under each delegation, keyed by the delegation's hash. A request's amount (its `maxAmount`) is reserved under the budget (`maxAmount`) of every link that has one, in the same atomic step as the check, if it fits in each with what was already spent or reserved; otherwise the request is refused. The reservation is confirmed when the task completes and released when it fails, so two concurrent requests cannot both pass. A reservation left open by a crash keeps counting: the server cannot know whether the action took place.
 
 **Siblings.** A server sees only its own chain, so it cannot check what the delegator gave to others. Before issuing delegations under the same parent, the delegator MUST check that each one narrows the parent under the schema of its delegate and that their budgets add up to at most the parent's. Because each server also reserves under the root's budget, no single server spends more than the principal's maximum.
+
+**Roots that narrow a root.** A principal MAY sign a root that narrows another of its roots, for example to approve one booking of a plan. The reference example's approval (D0′):
+
+- carries the root's constraints narrowed to one offer, and pins the offer (`offerId`) and the agent (`agent`);
+- names the root it narrows (`terms.narrows`);
+- shares the root's expiry and its status entry, so revoking the mandate revokes it;
+- is booked once: the agent keys the booking by the approval's hash.
+
+A server verifies it as any root. The delegate checks that it narrows the root it names, under the schema of the agent.
 
 ## 11. The task log
 
@@ -354,13 +413,32 @@ The verifier (an arbiter) trusts none of it blindly. In this order it:
 
 The bundle reveals one payload; the rest of the task appears only as hashes. Checking the keys as of the anchor's block shows that the key was valid when the root was anchored, after the message was signed, even if the signer has rotated its key since.
 
-A ruling is a `DisputeRulingCredential` signed by the arbiter; verifiers that trust the arbiter count it in the behaviour factor ([section 9](#9-web-of-trust)).
+**Jurisdiction.** An arbiter rules only on a task whose chain names it. The request's delegations, bound to the request by hash, lead to a root that the claimant signed and that lists the arbiter.
+
+**Rulings.** The arbiter decides under a deterministic rule, which it names in the ruling. Under the reference rule, `overcharge-v1`, the agent is at fault if it charged more than the lower of two prices:
+
+- the approved price: the request's, signed by the coordinator under the principal's mandate, or the principal's own when the chain's root is the principal's approval of the booking ([section 10](#10-delegation-chains));
+- the price in the agent's own signed confirmation.
+
+Amounts in different currencies are not compared, and the rule then does not decide.
+
+The arbiter issues a `RulingCredential` ([7.4](#74-rulingcredential)) to the parties and publishes its record:
+
+`RulingRegistry.publish(arbiter, agent, issuer, skill, task, rulingHash, agentAtFault)`
+
+- `arbiter`, `agent` and `issuer` are the ERC-1056 identities of the arbiter, of the agent and of the issuer of the agent's skill credential.
+- `skill` is keccak256 of the skill's name, and `task` the task commitment.
+- `rulingHash` is keccak256 of the credential's JWT.
+
+The transaction must come from the arbiter identity's current owner. A record is written once, and only that owner can revoke it (`revoke(rulingHash)`). `rulingsByAgent(agent, skill)` and `rulingsByIssuer(issuer, skill)` list the records. Verifiers read them from contract state, never from event logs, which nodes may drop. The contract does not judge arbiters: any identity can publish rulings as itself, and each verifier weighs them by its own trust in the arbiter ([section 9](#9-web-of-trust)).
+
+**The arbiter's credential.** An arbiter holds a `SkillCredential` for the skill `arbitration`. Its DID document has a service of type `CredentialList`, added through an ERC-1056 attribute, whose endpoint serves `{"holder": "<DID>", "credentials": ["<JWT>", …]}`. A verifier thus finds the credential from the arbiter's address in a record.
 
 ## 14. Checks and errors
 
 ### 14.1 Client
 
-The client MUST verify the card ([4.2](#42-signature-and-binding)) and then the VP of the challenge response: its signature, the client's nonce and audience, every embedded credential (signature, validity, status bit), a skill credential for the requested skill whose subject is the holder, and trust in its issuer (score × behaviour factor ≥ threshold). The credentials are read from the signed JWT, never from an outer JSON copy, and an invalid or revoked credential is refused before its issuer is scored. For a request of a task, the client MUST verify the server's response and receipt (signed by the server, addressed to the client, same task, exchange and step, naming the request, and committing to the content received) before recording them.
+The client MUST verify the card ([4.2](#42-signature-and-binding)) and then the VP of the challenge response: its signature, the client's nonce and audience, every embedded credential (signature, validity, status bit), a skill credential for the requested skill whose subject is the holder, and trust: the agent's score, its issuer's score after the rulings against the agent, reaches the bar of the action's level of risk ([section 9](#9-web-of-trust)). The credentials are read from the signed JWT, never from an outer JSON copy, and an invalid or revoked credential is refused before its issuer is scored. For a request of a task, the client MUST verify the server's response and receipt (signed by the server, addressed to the client, same task, exchange and step, naming the request, and committing to the content received) before recording them.
 
 ### 14.2 Server
 
@@ -385,7 +463,7 @@ Every check returns `ok`, a stable `reason` and its duration. The reasons, which
 | Presentation and credentials | `accepted`, `invalid presentation signature`, `challenge mismatch`, `audience mismatch`, `invalid presentation`, `no credential in presentation`, `invalid credential signature`, `credential does not match its proof`, `expired credential`, `invalid credential`, `subject mismatch`, `skill mismatch`, `untrusted issuer`, `revoked credential`, `status check unavailable`, `invalid challenge response`, `holder mismatch` |
 | Trust | `no trust path`, `trust score below threshold` |
 | Requests | `request verified`, `missing signed request`, `invalid request signature`, `request audience mismatch`, `expired request`, `request content mismatch`, `request task mismatch`, `unknown nonce`, `nonce already used`, `expired nonce`, `SSI extension required` |
-| Delegations | `delegation chain verified`, `missing delegation`, `delegation chain too long`, `invalid delegation`, `invalid delegation signature`, `delegation not yet valid`, `expired delegation`, `revoked delegation`, `delegation root not signed by the principal`, `broken delegation chain`, `delegation not addressed to this agent`, `request not signed by the last delegator`, `request not bound to its delegation`, `delegation not bound to a task`, `delegation bound to another task`, `unknown action`, `action not delegated`, `missing action`, `invalid constraints`, `delegation widens its parent`, `request outside its delegation`, `delegated budget exceeded`, `currency mismatch` |
+| Delegations | `delegation chain verified`, `missing delegation`, `delegation chain too long`, `invalid delegation`, `invalid delegation signature`, `delegation not yet valid`, `expired delegation`, `revoked delegation`, `delegation root not signed by the principal`, `broken delegation chain`, `delegation not addressed to this agent`, `request not signed by the last delegator`, `request not bound to its delegation`, `delegation not bound to a task`, `delegation bound to another task`, `unknown action`, `action not delegated`, `missing action`, `invalid constraints`, `delegation widens its parent`, `request outside its delegation`, `delegated budget exceeded`, `currency mismatch`, `arbiter not accepted` |
 | Log | `response verified`, `missing signed response`, `invalid signed response`, `response content mismatch`, `invalid receipt`, `invalid log record`, `logs match`, `logs differ`, `invalid inclusion proof` |
 | Co-signing | `root co-signed`, `co-signature refused`, `no co-signature before the deadline`, `invalid co-signature` |
 | Evidence | `evidence verified`, `invalid evidence`, `task not anchored` |
@@ -399,7 +477,13 @@ Every check returns `ok`, a stable `reason` and its duration. The reasons, which
 - **Streams.** In `message/stream`, the server verifies the request and returns the next nonce and its receipt, but signs no response leaf: a logged exchange uses `message/send`.
 - **Close and co-sign messages** need no nonce: the receipts they carry are signed, and a server co-signs only a root that holds its own signed subtree root.
 - **Denial of anchoring.** Before the anchor, a coordinator can still refuse to anchor; the servers keep their own signed copies of their conversations and their co-signatures.
-- **Language models** never hold keys, credentials, nonces or delegations. A model's choices are arguments to code, and every check is code.
+- **Language models** never hold keys, credentials, nonces or delegations. A model may extract facts from the principal's words and choose among what the code allows. Its choices are arguments to code, and every check is code. Nothing that can loosen security comes from natural language: a lower level, a higher cap or another arbiter.
+- **A root that pins no agent.** A root for one part of a task, such as a hotel booking with its cap, names no agent. A delegate could engage several agents under it. Each one reserves under the root's budget in its own ledger, and none can see what the others reserved.
+  - The delegate's code prevents this: the reference assistant makes one plan per task, with one offer per part, and carries it out once.
+  - The log proves it afterwards: every delegation the delegate issues is a leaf of the anchored task log, so the log shows which agents were engaged under each root.
+  - A principal who wants the agents themselves to enforce a single booking signs a root that pins it ([section 10](#10-delegation-chains)): its offer, its agent and its price, booked once.
+- **Rulings are public.** A record names the agent, its issuer and the skill, with a salted commitment to the task: nothing about the principal or the coordinator. The ruling credential and the evidence stay with the parties.
+- **Future work.** This version has no anomaly rule, which would raise the level of a booking from the history of the task, for example a sudden change of agent or price.
 
 ## 16. A2A 1.0
 

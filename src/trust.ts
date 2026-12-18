@@ -31,10 +31,16 @@
  * it. What lies beyond a cap is ignored and the walk is marked truncated: a
  * cap can only lower a score.
  *
- * Agent score = issuer score × behaviour factor; the factor halves for each
- * dispute proven against the agent in the last 365 days (both configurable).
- * The agent is accepted when its score reaches the threshold of the risk of
- * the action: quotes, bookings, bookings above a high-value amount.
+ * Agent score = issuer score × Π(1 − W_AGENT·t), over the rulings against the
+ * agent for the skill in the `RulingRegistry` (rulings.ts) that found it at
+ * fault, are not revoked and are at most 365 days old; t is the verifier's
+ * trust in the ruling's arbiter (arbiters.ts). The positive score comes
+ * first, then the rulings, once. Rulings never lower an issuer's score, nor
+ * the scores of its other agents: an issuer answers for its agents through
+ * its endorsers, who can read the registry and withdraw their endorsements.
+ * The agent is accepted when its score reaches the bar of the action's level
+ * of risk (risk.ts): 0.5 for a quote, 0.6, 0.7 and 0.8 for a low, medium and
+ * high booking.
  *
  * A fixed list of trusted issuers is the special case with anchors and no
  * endorsements ({@link fixedListPolicy}).
@@ -42,9 +48,9 @@
 import type { DIDDocument } from '@veramo/core-types'
 import { performance } from 'node:perf_hooks'
 import type { Actor } from './actor.js'
-import type { Money } from './constraints.js'
 import { type Endorsement, type EndorsementListing, type EndorsementSource, verifyEndorsementSignature } from './endorsements.js'
 import { resolveDidDocument } from './identity.js'
+import type { RulingSource } from './rulings.js'
 import { REASON, type StatusChecker, type TrustEvaluation, type TrustEvaluator } from './verification.js'
 
 // ---------------------------------------------------------------------------
@@ -427,120 +433,65 @@ export class WebOfTrust {
 }
 
 // ---------------------------------------------------------------------------
-// Thresholds by risk
+// Rulings
 // ---------------------------------------------------------------------------
 
-/** The trust an agent needs, by the risk of the action. */
-export interface TrustThresholds {
-  /** Actions that spend nothing, e.g. quotes. */
-  quote: number
-  /** Bookings up to `highValueAbove`. */
-  booking: number
-  /** Bookings above `highValueAbove`. */
-  highValue: number
-  highValueAbove: Money
-}
-
-export const DEFAULT_TRUST_THRESHOLDS: Readonly<TrustThresholds> = {
-  quote: 0.5,
-  booking: 0.7,
-  highValue: 0.85,
-  highValueAbove: { amount: 500, currency: 'EUR' },
-}
-
-/** The risk of what the verifier is about to ask the agent. */
-export type ActionRisk = { kind: 'quote' } | { kind: 'booking'; amount: Money }
-
-export type RiskLevel = 'quote' | 'booking' | 'high value'
-
 /**
- * The threshold for an action: quotes; bookings; bookings above the
- * high-value amount. An amount in another currency than the high-value one
- * cannot be compared, so it counts as high value.
+ * Weight of a ruling against an agent: a ruling by an arbiter the verifier
+ * trusts fully (t = 1) multiplies the agent's score by 1 − W_AGENT = 0.5.
+ *
+ * Why 0.5: 1 − W_AGENT < BARS.low (0.5 < 0.6, risk.ts). One ruling by a fully
+ * trusted arbiter keeps even an agent certified by an anchor (issuer score 1)
+ * out of every booking; it can still give quotes (bar 0.5). Two such rulings
+ * (0.25) keep it out of quotes as well.
  */
-export function thresholdFor(thresholds: TrustThresholds, risk: ActionRisk): { threshold: number; level: RiskLevel } {
-  if (risk.kind === 'quote') return { threshold: thresholds.quote, level: 'quote' }
-  const { highValueAbove } = thresholds
-  if (risk.amount.currency !== highValueAbove.currency || risk.amount.amount > highValueAbove.amount) {
-    return { threshold: thresholds.highValue, level: 'high value' }
-  }
-  return { threshold: thresholds.booking, level: 'booking' }
+export const W_AGENT = 0.5
+
+function arbiterTrustValue(t: number): number {
+  if (!Number.isFinite(t) || t < 0 || t > 1) throw new Error(`the trust in an arbiter is between 0 and 1, got ${t}`)
+  return t
+}
+
+/** What one ruling multiplies the agent's score by: 1 − W_AGENT·t, t ∈ [0, 1] being the trust in its arbiter. */
+export function rulingFactor(t: number): number {
+  return roundScore(1 - W_AGENT * arbiterTrustValue(t))
 }
 
 /**
- * Thresholds that are at least as strict as `base`: each minimum can only go
- * up, the high-value amount only down. Used when a verifier adds its own
- * policy to the thresholds of a mandate: it may raise them, never lower them.
+ * Agent score = issuer score × Π(1 − W_AGENT·t), one t per ruling that counts
+ * against the agent: the positive score first, then the rulings, once.
  */
-export function raiseThresholds(base: TrustThresholds, stricter: Partial<TrustThresholds>): TrustThresholds {
-  const above = stricter.highValueAbove
-  return {
-    quote: Math.max(base.quote, stricter.quote ?? 0),
-    booking: Math.max(base.booking, stricter.booking ?? 0),
-    highValue: Math.max(base.highValue, stricter.highValue ?? 0),
-    highValueAbove:
-      above && above.currency === base.highValueAbove.currency && above.amount < base.highValueAbove.amount
-        ? { ...above }
-        : { ...base.highValueAbove },
-  }
+export function agentScoreAfterRulings(issuerScore: number, trustInArbiters: readonly number[]): number {
+  return roundScore(trustInArbiters.reduce((score, t) => score * (1 - W_AGENT * arbiterTrustValue(t)), issuerScore))
 }
-
-// ---------------------------------------------------------------------------
-// Behaviour factor
-// ---------------------------------------------------------------------------
-
-export interface BehaviourPolicy {
-  /** Multiplier per proven dispute (default 0.5). */
-  factor: number
-  /** How long a proven dispute counts, in days (default 365). */
-  windowDays: number
-}
-
-export const DEFAULT_BEHAVIOUR_POLICY: Readonly<BehaviourPolicy> = { factor: 0.5, windowDays: 365 }
-
-/** factor^n, where n counts the rulings issued in the last `windowDays` (times in ms). */
-export function behaviourFactor(
-  rulingTimes: readonly number[],
-  policy: BehaviourPolicy = DEFAULT_BEHAVIOUR_POLICY,
-  now: number = Date.now(),
-): number {
-  const since = now - policy.windowDays * 24 * 3600 * 1000
-  const counted = rulingTimes.filter((t) => t > since && t <= now).length
-  return roundScore(policy.factor ** counted)
-}
-
-/** What a verifier knows about an agent's behaviour. */
-export interface BehaviourRecord {
-  /** 1 when nothing was proven against the agent. */
-  factor: number
-  /** Rulings that count, for the record. */
-  rulings: Array<{ id: string; issuedAt: number }>
-}
-
-/** Looks up the behaviour record of an agent, e.g. from the rulings the verifier holds. */
-export type BehaviourSource = (agent: string) => Promise<BehaviourRecord>
 
 // ---------------------------------------------------------------------------
 // Decision
 // ---------------------------------------------------------------------------
 
 export interface TrustEvaluatorOptions {
-  /** Minimum agent score, e.g. from {@link thresholdFor}. */
+  /** Minimum agent score: the bar of the action's level of risk (`BARS`, risk.ts). */
   threshold: number
-  behaviour?: BehaviourSource
+  /** The rulings against the agent, e.g. `registryRulingSource` (rulings.ts); without it, agent score = issuer score. */
+  rulings?: RulingSource
 }
 
 /**
- * A {@link TrustEvaluator} for `verifyPresentation`: the issuer's score in the
- * verifier's Web of Trust, times the agent's behaviour factor, against the
- * threshold. Reasons: `accepted`, `no trust path` (issuer score 0), `trust
- * score below threshold`.
+ * A {@link TrustEvaluator} for `verifyPresentation`. First the positive
+ * score: the issuer's score in the verifier's Web of Trust. Then the rulings,
+ * once: agent score = issuer score × Π(1 − W_AGENT·t). The agent is accepted
+ * when its score reaches the threshold. Reasons: `accepted`, `no trust path`
+ * (issuer score 0), `trust score below threshold`. The details are the
+ * decision record: the issuer score, every ruling counted (its hash, arbiter,
+ * t and factor), and the agent score.
  */
 export function trustEvaluator(web: WebOfTrust, options: TrustEvaluatorOptions): TrustEvaluator {
   return async ({ holder, issuer, skill }): Promise<TrustEvaluation> => {
     const issuerScore = await web.scoreIssuer(issuer, skill)
-    const behaviour = options.behaviour ? await options.behaviour(holder) : { factor: 1, rulings: [] }
-    const score = roundScore(issuerScore.score * behaviour.factor)
+    // An issuer score of 0 stays 0 whatever the rulings: they are not read.
+    const rulings = options.rulings && issuerScore.score > 0 ? await options.rulings(holder, skill) : undefined
+    const counted = rulings?.counted ?? []
+    const score = agentScoreAfterRulings(issuerScore.score, counted.map((r) => r.t))
     const ok = score + EPSILON >= options.threshold
     return {
       ok,
@@ -551,8 +502,8 @@ export function trustEvaluator(web: WebOfTrust, options: TrustEvaluatorOptions):
         skill,
         issuerScore: issuerScore.score,
         anchor: issuerScore.anchor,
-        behaviourFactor: behaviour.factor,
-        rulings: behaviour.rulings,
+        rulings: counted.map(({ rulingHash, arbiter, t, factor, reason }) => ({ rulingHash, arbiter, t, factor, ...(reason ? { reason } : {}) })),
+        ...(rulings && rulings.ignored.length > 0 ? { ignoredRulings: rulings.ignored } : {}),
         score,
         threshold: options.threshold,
         paths: issuerScore.paths,

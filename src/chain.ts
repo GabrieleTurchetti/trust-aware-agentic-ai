@@ -19,7 +19,10 @@ export const NETWORK_NAME = 'development'
 
 /**
  * Hardhat's default development account #0, the deployer. Its key is derived
- * from a public mnemonic and only ever holds value on the local chain.
+ * from a public mnemonic and only ever holds value on the local chain: the
+ * wallets of {@link hardhatWallet} sign for chain id 31337 only (EIP-155), so a
+ * node of any other chain refuses their transactions, and
+ * {@link assertLocalChain} refuses an endpoint that answers another chain id.
  */
 export const HARDHAT_ACCOUNT_0 = {
   address: '0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266',
@@ -133,9 +136,24 @@ export async function startLocalChain(options: StartChainOptions = {}): Promise<
   throw new Error(`hardhat node did not answer within ${timeoutMs} ms:\n${output.join('')}`)
 }
 
-/** A wallet for Hardhat's default account #0, connected to the chain. */
+/** A wallet for Hardhat's default account #0, connected to the chain. It signs for chain id 31337 only. */
 export function hardhatWallet(rpcUrl: string): Wallet {
-  return new Wallet(HARDHAT_ACCOUNT_0.privateKey, createProvider(rpcUrl))
+  return new Wallet(HARDHAT_ACCOUNT_0.privateKey, createProvider(rpcUrl, HARDHAT_CHAIN_ID))
+}
+
+/**
+ * Refuses an endpoint that answers a chain id other than the local Hardhat
+ * chain's (31337), before keys derived from Hardhat's public mnemonic are used
+ * with it. An endpoint that does not answer passes: nothing can be sent to it.
+ */
+export async function assertLocalChain(rpcUrl: string): Promise<void> {
+  const chainId = await chainIdAt(rpcUrl)
+  if (chainId !== undefined && chainId !== HARDHAT_CHAIN_ID) {
+    throw new Error(
+      `the chain at ${rpcUrl} has chain id ${chainId}: keys derived from Hardhat's public mnemonic are refused ` +
+        `outside the local chain (${HARDHAT_CHAIN_ID})`,
+    )
+  }
 }
 
 /** Reads a Hardhat artifact produced by `npm run compile`. */
@@ -192,7 +210,16 @@ export async function deployTaskAnchor(deployer: Wallet, registry: string): Prom
   return (await deployContract(deployer, abi as InterfaceAbi, bytecode, [registry])).address
 }
 
-/** The three contracts of the trust layer. */
+/** Deploys `contracts/RulingRegistry.sol`, bound to the ERC-1056 registry at `registry`. */
+export async function deployRulingRegistry(deployer: Wallet, registry: string): Promise<string> {
+  const { abi, bytecode } = readArtifact('RulingRegistry')
+  return (await deployContract(deployer, abi as InterfaceAbi, bytecode, [registry])).address
+}
+
+/** The contracts of the trust layer. */
+export type TrustContractName = 'registry' | 'statusList' | 'taskAnchor' | 'rulingRegistry'
+
+/** The four contracts of the trust layer. */
 export interface TrustContracts {
   /** ERC-1056 registry address. */
   registry: string
@@ -200,25 +227,31 @@ export interface TrustContracts {
   statusList: string
   /** TaskAnchor contract address. */
   taskAnchor: string
+  /** RulingRegistry contract address. */
+  rulingRegistry: string
   /** One receipt per deployment, e.g. for gas measurements. */
-  deployments: Record<'registry' | 'statusList' | 'taskAnchor', DeploymentReceipt>
+  deployments: Record<TrustContractName, DeploymentReceipt>
 }
 
 /**
- * Deploys the ERC-1056 registry, then the StatusList and TaskAnchor contracts
- * bound to it, from `deployer`.
+ * Deploys the ERC-1056 registry, then the StatusList, TaskAnchor and
+ * RulingRegistry contracts, all three bound to it, from `deployer`.
  */
 export async function deployTrustContracts(deployer: Wallet): Promise<TrustContracts> {
   const registry = await deployContract(deployer, EthereumDIDRegistry.abi, EthereumDIDRegistry.bytecode)
-  const statusListArtifact = readArtifact('StatusList')
-  const taskAnchorArtifact = readArtifact('TaskAnchor')
-  const statusList = await deployContract(deployer, statusListArtifact.abi as InterfaceAbi, statusListArtifact.bytecode, [registry.address])
-  const taskAnchor = await deployContract(deployer, taskAnchorArtifact.abi as InterfaceAbi, taskAnchorArtifact.bytecode, [registry.address])
+  const bound = async (name: string) => {
+    const { abi, bytecode } = readArtifact(name)
+    return deployContract(deployer, abi as InterfaceAbi, bytecode, [registry.address])
+  }
+  const statusList = await bound('StatusList')
+  const taskAnchor = await bound('TaskAnchor')
+  const rulingRegistry = await bound('RulingRegistry')
   return {
     registry: registry.address,
     statusList: statusList.address,
     taskAnchor: taskAnchor.address,
-    deployments: { registry, statusList, taskAnchor },
+    rulingRegistry: rulingRegistry.address,
+    deployments: { registry, statusList, taskAnchor, rulingRegistry },
   }
 }
 
@@ -237,7 +270,7 @@ export interface ChainSetup extends TrustContracts {
   stop(): Promise<void>
 }
 
-/** Starts the chain and deploys the three contracts with Hardhat account #0. */
+/** Starts the chain and deploys the four contracts with Hardhat account #0. */
 export async function setupLocalChain(options: StartChainOptions = {}): Promise<ChainSetup> {
   const chain = await startLocalChain(options)
   try {

@@ -1,5 +1,5 @@
 /**
- * Starts and stops the seven agents, as processes of their own (the demo) or
+ * Starts and stops the eight agents, as processes of their own (the demo) or
  * in this process (the tests). Either way they talk to the AI Assistant only
  * over A2A (HTTP on localhost) and to the chain over JSON-RPC.
  */
@@ -22,6 +22,8 @@ export interface LaunchOptions {
   /** Receives each line an agent prints, with its name. */
   onLine?: (name: string, line: string) => void
   ids?: readonly AgentId[]
+  /** For tests, in this process only: the agents that refuse every booking, with the reason. */
+  failBookings?: Partial<Record<AgentId, string>>
 }
 
 /** Starts one agent process and resolves once its Agent Card is served. */
@@ -65,6 +67,7 @@ export async function launchAgents(options: LaunchOptions): Promise<RunningAgent
       ? startAgentServer(options.deployment, id, {
           trust: options.trust,
           ...(options.onLine ? { log: (line: string) => options.onLine!(AGENTS[id].name, line) } : {}),
+          ...(options.failBookings?.[id] ? { failBookings: options.failBookings[id] } : {}),
         })
       : startAgentProcess(id, options)
   const results = await Promise.allSettled((options.ids ?? AGENT_IDS).map(start))

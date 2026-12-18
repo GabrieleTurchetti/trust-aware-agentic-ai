@@ -14,6 +14,7 @@ import { Contract, getAddress, hexlify, Interface, isAddress, isHexString, type 
 import { randomBytes } from 'node:crypto'
 import type { Actor } from './actor.js'
 import { didEthrAddress, ethereumAddressOf, ethereumSigner } from './identity.js'
+import { RULING_REGISTRY_ABI } from './rulings.js'
 import { STATUS_LIST_ABI } from './status.js'
 
 /** Human-readable ABI of `contracts/TaskAnchor.sol`. */
@@ -49,13 +50,15 @@ function requireBytes32(name: string, value: string): string {
 }
 
 /** The custom errors of the library's contracts, to decode the data of a revert. */
-const CONTRACT_ERRORS = new Interface([...new Set([...TASK_ANCHOR_ABI, ...STATUS_LIST_ABI].filter((f) => f.startsWith('error ')))])
+const CONTRACT_ERRORS = new Interface([
+  ...new Set([...TASK_ANCHOR_ABI, ...STATUS_LIST_ABI, ...RULING_REGISTRY_ABI].filter((f) => f.startsWith('error '))),
+])
 
 /**
  * The name of the custom error a reverted contract call reports, e.g.
  * `AlreadyAnchored`, if any. ethers decodes it only for some calls; for a
  * revert during gas estimation it leaves the raw data, decoded here against
- * the errors of `StatusList` and `TaskAnchor`.
+ * the errors of `StatusList`, `TaskAnchor` and `RulingRegistry`.
  */
 export function revertReason(error: unknown): string | undefined {
   const e = error as { revert?: { name?: unknown }; reason?: unknown; data?: unknown } | undefined

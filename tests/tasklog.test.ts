@@ -16,7 +16,6 @@ import {
   conversationTree,
   ethereumAddressOf,
   fundAddress,
-  issueDisputeRuling,
   isSalt,
   leafHash,
   type LogEntry,
@@ -32,7 +31,6 @@ import {
   REASON,
   recordEntry,
   revertReason,
-  rulingsBehaviourSource,
   saltedHash,
   setupLocalChain,
   signCosignature,
@@ -354,34 +352,6 @@ describe('the signed task log on a local chain', { timeout: 180_000 }, () => {
         ['not a bundle', { type: 'note' }, REASON.evidenceInvalid],
       ]
       for (const [what, tampered, reason] of cases) assert.equal((await check(tampered)).reason, reason, what)
-    })
-
-    it('counts only the rulings upheld against an agent by a trusted arbiter, in the window', async () => {
-      const rule = (arbiter: 'arbiter' | 'silent', subject: string, outcome: 'upheld' | 'dismissed', issuanceDate?: Date) =>
-        issueDisputeRuling(a[arbiter].actor, {
-          issuer: did(arbiter),
-          subject,
-          claimant: did('assistant'),
-          taskId,
-          outcome,
-          evidence: leafHash(confirmationLeaf),
-          summary: 'charged €520 for a stay confirmed at €390',
-          ...(issuanceDate ? { issuanceDate } : {}),
-        })
-      const rulings = [
-        await rule('arbiter', did('hotel'), 'upheld'),
-        await rule('arbiter', did('hotel'), 'dismissed'),
-        await rule('silent', did('hotel'), 'upheld'),
-        await rule('arbiter', did('hotel'), 'upheld', new Date(Date.now() - 400 * 24 * 3600 * 1000)),
-        await rule('arbiter', did('tours'), 'upheld'),
-      ]
-      const source = rulingsBehaviourSource(a.assistant.actor, { rulings: async () => rulings, arbiters: [did('arbiter')] })
-      const hotel = await source(did('hotel'))
-      assert.equal(hotel.factor, 0.5)
-      assert.equal(hotel.rulings.length, 2, 'the old one is held, but out of the window')
-      const twice = rulingsBehaviourSource(a.assistant.actor, { rulings: async () => [rulings[0]!, await rule('arbiter', did('hotel'), 'upheld')], arbiters: [did('arbiter')] })
-      assert.equal((await twice(did('hotel'))).factor, 0.25)
-      assert.equal((await source(did('silent'))).factor, 1)
     })
   })
 })

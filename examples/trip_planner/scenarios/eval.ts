@@ -43,9 +43,10 @@ import {
   WebOfTrust,
 } from 'trust-aware-agentic-ai'
 import { launchAgents, stopAgents } from '../agents/launcher.js'
-import { issueTaskDelegations, planDelegations } from '../assistant/delegations.js'
+import { issueTaskDelegations, planDelegation } from '../assistant/delegations.js'
 import { mandateRequestFrom } from '../assistant/extract.js'
 import type { Narrator } from '../assistant/planner.js'
+import { mandateArbiters } from '../assistant/policy.js'
 import { serveIssuersWeb } from '../issuers/web.js'
 import { signMandate } from '../wallet/mandate.js'
 import { keyStoreSecret, openWorldActor } from '../world/actors.js'
@@ -219,6 +220,7 @@ export async function runEval(options: EvalOptions): Promise<{ report: EvalRepor
     { transaction: 'deploy ERC-1056 registry', gas: Number(deployment.deploymentGas.registry) },
     { transaction: 'deploy StatusList', gas: Number(deployment.deploymentGas.statusList) },
     { transaction: 'deploy TaskAnchor', gas: Number(deployment.deploymentGas.taskAnchor) },
+    { transaction: 'deploy RulingRegistry', gas: Number(deployment.deploymentGas.rulingRegistry) },
     ...Object.entries(deployment.serviceGas).map(([agent, g]) => ({ transaction: `AgentCard service (${nameOfDid(deployment.dids, deployment.dids[agent as keyof typeof deployment.dids])})`, gas: Number(g) })),
     ...Object.entries(deployment.endorsementServiceGas).map(([issuer, g]) => ({ transaction: `EndorsementList service (${nameOfDid(deployment.dids, deployment.dids[issuer as keyof typeof deployment.dids])})`, gas: Number(g) })),
     ...deployment.revocations.map((r) => ({ transaction: `revocation (status list, ${r.issuer})`, gas: Number(r.gasUsed) })),
@@ -268,17 +270,21 @@ function tripProofOf(deployment: Deployment, trip: TripOutcome): EvalReport['tri
   return { conversationLeaves: proof.inner.size, taskLeaves: proof.outer.size, hashes: proof.inner.path.length + proof.outer.path.length }
 }
 
-/** The hotel's check of D0 → D1 → request, measured in a loop. */
+/** The hotel's check of its root of D0 → D1 → request, measured in a loop. */
 async function measureDelegationChain(deployment: Deployment, trip: TripOutcome, iterations: number) {
   const alice = await openWorldActor(deployment, 'alice')
   let jwt: string
   try {
-    const signed = await signMandate(alice, deployment, mandateRequestFrom(trip.proposal, { delegate: deployment.dids.assistant }), {
+    const request = mandateRequestFrom(trip.proposal, { delegate: deployment.dids.assistant, arbiters: mandateArbiters(deployment) })
+    const signed = await signMandate(alice, deployment, request, {
       nameOf: (did) => nameOfDid(deployment.dids, did),
-      confirm: async () => true,
+      review: async () => 'sign',
+      confirmLowering: async () => false,
     })
     if (!signed.signed) throw new Error('no mandate')
-    jwt = signed.jwt
+    const root = signed.roots.find((r) => r.component === 'hotel')
+    if (!root) throw new Error('the mandate has no hotel')
+    jwt = root.jwt
   } finally {
     await alice.actor.close()
   }
@@ -288,9 +294,15 @@ async function measureDelegationChain(deployment: Deployment, trip: TripOutcome,
   const taskId = randomTaskId()
   let d1jwt: string
   try {
-    const plan = planDelegations(d0.delegation, [{ did: deployment.dids.hotel, name: AGENTS.hotel.name, action: ACTION.hotel, schemas: actionSchemasOf(SKILL.hotel) }])
+    const plan = planDelegation(d0.delegation, {
+      did: deployment.dids.hotel,
+      name: AGENTS.hotel.name,
+      action: ACTION.hotel,
+      schemas: actionSchemasOf(SKILL.hotel),
+      arbiter: deployment.dids.arbiter,
+    })
     if (!plan.ok) throw new Error(plan.errors.join('; '))
-    d1jwt = (await issueTaskDelegations(assistant, deployment, d0.delegation, plan.delegations, taskId))[0]!.jwt
+    d1jwt = (await issueTaskDelegations(assistant, deployment, [plan.delegation], taskId))[0]!.jwt
   } finally {
     await assistant.actor.close()
   }
@@ -313,7 +325,7 @@ async function measureDelegationChain(deployment: Deployment, trip: TripOutcome,
           contextId: taskId,
           authorization: d1.delegation.hash,
         },
-        { schemas: actionSchemasOf(SKILL.hotel), statusChecker, maxDepth: 2 },
+        { schemas: actionSchemasOf(SKILL.hotel), statusChecker, maxDepth: 2, acceptedArbiters: [deployment.dids.arbiter] },
       )
       if (!result.ok) throw new Error(`the chain does not verify: ${result.reason}`)
       times.push(result.durationMs)

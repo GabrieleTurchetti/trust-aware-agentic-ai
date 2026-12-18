@@ -3,16 +3,19 @@ import { after, before, describe, it } from 'node:test'
 import { SigningKey, Wallet } from 'ethers'
 import {
   addServiceEndpoint,
+  assertDevelopmentChain,
   type ChainSetup,
   controllerAddressOf,
   controllerKey,
   createActor,
   createIdentity,
   ethereumAddressOf,
+  ethereumSigner,
   fundAddress,
   HARDHAT_ACCOUNT_0,
   hardhatAccount,
   type IIdentifier,
+  isHardhatDevelopmentKey,
   REASON,
   resolveDidDocument,
   resolveDidDocumentAt,
@@ -56,6 +59,52 @@ describe('identity helpers', () => {
   it('refuses identifiers without a secp256k1 controller key', () => {
     assert.throws(() => ethereumAddressOf(identifierWith([{ ...account0, type: 'Ed25519' }], 'account-0')), /secp256k1/)
     assert.throws(() => controllerKey(identifierWith([])), /no keys/)
+  })
+})
+
+describe("the guard on Hardhat's public keys", () => {
+  const data = tempDir('identity-guard')
+
+  after(() => data.cleanup())
+
+  it('recognizes the keys derived from the public mnemonic, and no other', () => {
+    assert.equal(isHardhatDevelopmentKey(HARDHAT_ACCOUNT_0.privateKey), true)
+    assert.equal(isHardhatDevelopmentKey(hardhatAccount(22).privateKey.toUpperCase().replace('0X', '0x')), true)
+    assert.equal(isHardhatDevelopmentKey(Wallet.createRandom().privateKey), false)
+    assert.doesNotThrow(() => assertDevelopmentChain(31337))
+    assert.throws(() => assertDevelopmentChain(1), /refused on chain 1/)
+  })
+
+  it('refuses to import a development key on any chain but the local one, and accepts other keys there', async () => {
+    const mainnet = await createActor({ name: 'mainnet', dataDir: data.dir, ethr: { ...OFFLINE_NETWORK, name: 'mainnet', chainId: 1 } })
+    try {
+      await assert.rejects(createIdentity(mainnet, { privateKey: hardhatAccount(3).privateKey }), /Hardhat's public mnemonic are refused on chain 1/)
+      // did:ethr omits the network name on mainnet.
+      assert.match((await createIdentity(mainnet, { privateKey: Wallet.createRandom().privateKey })).did, /^did:ethr:0x0[23]/)
+    } finally {
+      await mainnet.close()
+    }
+    const local = await createActor({ name: 'local', dataDir: data.dir, ethr: OFFLINE_NETWORK })
+    try {
+      assert.match((await createIdentity(local, { privateKey: hardhatAccount(3).privateKey })).did, /^did:ethr:development:0x0[23]/)
+    } finally {
+      await local.close()
+    }
+  })
+
+  it('refuses to sign transactions with a development key outside the local chain, however the key got there', async () => {
+    const development = identifierWith([secp256k1Key('account-5', new SigningKey(hardhatAccount(5).privateKey))], 'account-5')
+    const other = identifierWith([secp256k1Key('random', Wallet.createRandom().signingKey)], 'random')
+    const mainnet = await createActor({ name: 'mainnet-signer', dataDir: data.dir, ethr: { ...OFFLINE_NETWORK, name: 'mainnet', chainId: 1 } })
+    const local = await createActor({ name: 'local-signer', dataDir: data.dir, ethr: OFFLINE_NETWORK })
+    try {
+      assert.throws(() => ethereumSigner(mainnet, development), /refused on chain 1/)
+      assert.doesNotThrow(() => ethereumSigner(mainnet, other))
+      assert.doesNotThrow(() => ethereumSigner(local, development))
+    } finally {
+      await mainnet.close()
+      await local.close()
+    }
   })
 })
 

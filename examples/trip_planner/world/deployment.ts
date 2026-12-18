@@ -26,7 +26,7 @@ export const DEFAULT_DATA_DIR = path.join(EXAMPLE_ROOT, 'data')
 export const DEMO_CHAIN_PORT = 8570
 export const DEMO_RPC_URL = `http://127.0.0.1:${DEMO_CHAIN_PORT}`
 
-export type ContractName = 'registry' | 'statusList' | 'taskAnchor'
+export type ContractName = 'registry' | 'statusList' | 'taskAnchor' | 'rulingRegistry'
 
 export interface Deployment {
   /** The did:ethr network: the chain and its ERC-1056 registry. */
@@ -46,6 +46,8 @@ export interface Deployment {
   issuersWebPort: number
   /** Each agent's skill credential: its issuer, its index in the issuer's status list, and its hash. */
   credentials: Record<AgentId, { issuer: IssuerId; skill: Skill; statusIndex: number; hash: string }>
+  /** The arbiter's arbitration credential, listed at its `CredentialList` service, and the gas of that service. */
+  arbiterCredential: { issuer: IssuerId; skill: Skill; statusIndex: number; hash: string; serviceGas: string }
   /** The endorsements issued, with their index in the endorser's status list. */
   endorsements: Array<{ endorser: IssuerId; endorsed: IssuerId; scope: Skill[]; weight: number; statusIndex: number; hash: string }>
   /** Gas used by each endorsed issuer to publish its `EndorsementList` service, as a decimal string. */

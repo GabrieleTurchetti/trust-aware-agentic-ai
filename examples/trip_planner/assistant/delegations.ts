@@ -1,13 +1,16 @@
 /**
  * The AI Assistant's delegations to the agents it chose (D1).
  *
- * Alice's budget is split by fixed shares: 35 % for the flight, 45 % for the
- * hotel, 8 % for the tour (€350, €450 and €80 of her €1,000). Before signing
- * anything, the code checks that each D1 narrows Alice's mandate under the
- * schema the agent publishes in its signed Agent Card, and that the budgets
- * add up to at most the mandate's maximum (880 ≤ 1,000). Each D1 is then
- * signed by the assistant, bound to the task, valid for one hour (never
- * beyond the mandate) and revocable through the assistant's status list.
+ * Each booking goes ahead under the root of its own part in Alice's
+ * mandate. The D1 to the agent narrows that root, and only that root, under
+ * the schema the agent publishes in its signed Agent Card, and keeps all its
+ * constraints: the traveller, the city, the days, the cap (the budget of the
+ * booking) and, where Alice wants a refundable booking, `refundable: true`.
+ * Before signing, the code checks the narrowing and that the arbiter is one
+ * the root lists. Each D1 is then signed by the assistant, bound to the
+ * task, valid for one hour (never beyond the root) and revocable through the
+ * assistant's status list; its terms name the arbiter of disputes about the
+ * booking: the first arbiter of the root that the agent accepts.
  */
 import path from 'node:path'
 import {
@@ -20,20 +23,13 @@ import {
   delegationNarrowingErrors,
   issueDelegation,
   jwtHash,
+  mandateArbitersOf,
   type Money,
-  siblingBudgetErrors,
   StatusListIssuer,
 } from 'trust-aware-agentic-ai'
 import type { WorldActor } from '../world/actors.js'
 import type { Action } from '../world/actions.js'
 import type { Deployment } from '../world/deployment.js'
-
-/** The share of Alice's budget each booking may spend. */
-export const BUDGET_SHARES: Readonly<Record<Action, number>> = {
-  'flight.book': 0.35,
-  'hotel.reserve': 0.45,
-  'tour.book': 0.08,
-}
 
 /** How long a D1 is valid. */
 export const D1_VALIDITY_MS = 60 * 60 * 1000
@@ -46,57 +42,46 @@ export interface DelegationTarget {
   action: Action
   /** The schemas the agent publishes in its verified Agent Card. */
   schemas: ActionSchemas
+  /** DID of the arbiter of disputes: listed in the root's terms, accepted by the agent, named in the D1's terms. */
+  arbiter: string
 }
 
 export interface PlannedDelegation {
+  /** The root of the part, which the D1 narrows. */
+  root: Delegation
   target: DelegationTarget
-  /** D0's constraints, with the agent's share of the budget. */
+  /** The root's constraints. */
   constraints: ConstraintSet
+  /** The cap of the booking. */
   budget: Money
   expiresAt: number
 }
 
-export type DelegationPlan =
-  | { ok: true; delegations: PlannedDelegation[]; total: Money; limit: Money }
-  | { ok: false; errors: string[] }
-
-export interface PlanOptions {
-  /** Shares of the budget, by action (default {@link BUDGET_SHARES}). */
-  shares?: Partial<Record<Action, number>>
-  now?: number
-}
-
-const toCents = (amount: number) => Math.round(amount * 100) / 100
+export type DelegationPlan = { ok: true; delegation: PlannedDelegation } | { ok: false; errors: string[] }
 
 /**
- * Plans one D1 per target: D0's constraints with the target's share of the
- * budget, for its action only. The plan is refused, with every reason, when a
- * D1 would not narrow D0 under the target's schema or when the budgets add up
- * to more than D0's maximum.
+ * Plans the D1 of one booking: the root's constraints, for the target's
+ * action only. The plan is refused, with every reason, when the root has no
+ * budget, when the D1 would not narrow the root under the target's schema,
+ * or when the root does not list the arbiter.
  */
-export function planDelegations(mandate: Delegation, targets: DelegationTarget[], options: PlanOptions = {}): DelegationPlan {
-  const shares = { ...BUDGET_SHARES, ...options.shares }
-  const limitError = constraintValueError('money', mandate.constraints[BUDGET_FIELD])
-  if (limitError) return { ok: false, errors: [`the mandate has no budget: ${limitError}`] }
-  const limit = mandate.constraints[BUDGET_FIELD] as Money
-  const expiresAt = Math.min((options.now ?? Date.now()) + D1_VALIDITY_MS, mandate.expiresAt)
-  const errors: string[] = []
-  const delegations = targets.map((target): PlannedDelegation => {
-    const share = shares[target.action] ?? 0
-    const budget = { amount: toCents(limit.amount * share), currency: limit.currency }
-    const constraints = { ...(mandate.constraints as ConstraintSet), [BUDGET_FIELD]: budget }
-    const problems = delegationNarrowingErrors(target.schemas, target.action, mandate, { actions: [target.action], constraints, expiresAt })
-    errors.push(...problems.map((problem) => `${target.name}, ${target.action}: ${problem}`))
-    return { target, constraints, budget, expiresAt }
-  })
-  errors.push(...siblingBudgetErrors(mandate.constraints, delegations.map((d) => d.constraints)))
-  if (errors.length > 0) return { ok: false, errors }
-  const total = { amount: toCents(delegations.reduce((sum, d) => sum + d.budget.amount, 0)), currency: limit.currency }
-  return { ok: true, delegations, total, limit }
+export function planDelegation(root: Delegation, target: DelegationTarget, options: { now?: number } = {}): DelegationPlan {
+  const limitError = constraintValueError('money', root.constraints[BUDGET_FIELD])
+  if (limitError) return { ok: false, errors: [`the root has no budget: ${limitError}`] }
+  const budget = { ...(root.constraints[BUDGET_FIELD] as Money) }
+  const constraints = structuredClone(root.constraints as ConstraintSet)
+  const expiresAt = Math.min((options.now ?? Date.now()) + D1_VALIDITY_MS, root.expiresAt)
+  const errors = delegationNarrowingErrors(target.schemas, target.action, root, { actions: [target.action], constraints, expiresAt }).map(
+    (problem) => `${target.name}, ${target.action}: ${problem}`,
+  )
+  if (!(mandateArbitersOf(root.terms) ?? []).some((a) => a.did === target.arbiter)) errors.push(`${target.name}: the root does not list the arbiter ${target.arbiter}`)
+  return errors.length > 0 ? { ok: false, errors } : { ok: true, delegation: { root, target, constraints, budget, expiresAt } }
 }
 
 /** A D1 the assistant signed. */
 export interface IssuedDelegation {
+  /** The root it narrows. */
+  root: Delegation
   target: DelegationTarget
   jwt: string
   hash: string
@@ -115,11 +100,10 @@ export function assistantStatusList(assistant: WorldActor, deployment: Pick<Depl
   )
 }
 
-/** Signs the planned D1s, bound to `taskId`, each with an entry of the assistant's status list. */
+/** Signs the planned D1s, each under its own root, bound to `taskId`, each with an entry of the assistant's status list. */
 export async function issueTaskDelegations(
   assistant: WorldActor,
   deployment: Pick<Deployment, 'network' | 'contracts' | 'dataDir'>,
-  mandate: Delegation,
   plan: PlannedDelegation[],
   taskId: string,
   options: { now?: Date } = {},
@@ -131,17 +115,19 @@ export async function issueTaskDelegations(
     const credential = await issueDelegation(assistant.actor, {
       issuer: assistant.identifier.did,
       subject: planned.target.did,
-      onBehalfOf: mandate.onBehalfOf,
+      onBehalfOf: planned.root.onBehalfOf,
       actions: [planned.target.action],
       constraints: planned.constraints,
-      parent: mandate.jwt,
+      parent: planned.root.jwt,
       taskId,
+      terms: { arbiter: planned.target.arbiter },
       ...(options.now ? { issuanceDate: options.now } : {}),
       expirationDate: new Date(planned.expiresAt),
       credentialStatus: statusList.entry(statusIndex),
     })
     const jwt = credentialJwt(credential)
     issued.push({
+      root: planned.root,
       target: planned.target,
       jwt,
       hash: jwtHash(jwt),

@@ -4,8 +4,10 @@
  *   npm run trip:arbiter -- --dispute <file> [--out <file>] [--data <folder>]
  *
  * It reads a dispute (a claim and its evidence), verifies the evidence
- * against the chain, prints its report and signs a ruling, written to
- * `--out` as JSON ({outcome, summary, ruling}). `npm run trip:dispute` runs it.
+ * against the chain, applies the rule overcharge-v1, prints its report, signs
+ * a RulingCredential and publishes its record in the RulingRegistry; the
+ * outcome is written to `--out` as JSON ({outcome, summary, ruling,
+ * rulingHash, blockNumber}). `npm run trip:dispute` runs it.
  */
 import { readFileSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
@@ -25,7 +27,16 @@ async function main(): Promise<void> {
   try {
     const ruling = await ruleOnDispute(arbiter, deployment, dispute)
     for (const line of ruling.lines) console.log(withNames(deployment, line))
-    if (values.out) writeFileSync(path.resolve(values.out), JSON.stringify({ outcome: ruling.outcome, summary: ruling.summary, ruling: ruling.ruling ?? null }, null, 2) + '\n')
+    if (values.out) {
+      const out = {
+        outcome: ruling.outcome,
+        summary: ruling.summary,
+        ruling: ruling.ruling ?? null,
+        rulingHash: ruling.published?.rulingHash ?? null,
+        blockNumber: ruling.published?.blockNumber ?? null,
+      }
+      writeFileSync(path.resolve(values.out), JSON.stringify(out, null, 2) + '\n')
+    }
   } finally {
     await arbiter.actor.close()
   }

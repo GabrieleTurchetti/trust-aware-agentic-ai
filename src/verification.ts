@@ -101,6 +101,7 @@ export const REASON = {
   budgetExceeded: 'delegated budget exceeded',
   currencyMismatch: 'currency mismatch',
   actionMissing: 'missing action',
+  arbiterRefused: 'arbiter not accepted',
   // The signed log and its roots (tasklog.ts, cosign.ts)
   recordInvalid: 'invalid log record',
   requestTask: 'request task mismatch',

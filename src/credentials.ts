@@ -18,7 +18,12 @@ import type { Actor } from './actor.js'
 export const SKILL_CREDENTIAL_TYPE = 'SkillCredential'
 export const CREDENTIALS_CONTEXT = 'https://www.w3.org/2018/credentials/v1'
 
-const ONE_YEAR_MS = 365 * 24 * 3600 * 1000
+/**
+ * How long a `SkillCredential` is valid by default: 365 days. A ruling counts
+ * against an agent for as long (`RULING_WINDOW_MS` in rulings.ts is this same
+ * constant), so an agent cannot outlast a ruling on the credential it holds.
+ */
+export const SKILL_CREDENTIAL_VALIDITY_MS = 365 * 24 * 3600 * 1000
 
 export interface SkillCredentialInput {
   /** DID of the issuer; it must be managed by the issuing actor. */
@@ -30,7 +35,7 @@ export interface SkillCredentialInput {
   /** Free-text licence information, e.g. a licence number. */
   licence?: string
   issuanceDate?: Date
-  /** Defaults to one year after the issuance date. */
+  /** Defaults to {@link SKILL_CREDENTIAL_VALIDITY_MS} (365 days) after the issuance date. */
   expirationDate?: Date
   /** Status list entry, when the issuer supports revocation. */
   credentialStatus?: CredentialStatusReference
@@ -42,7 +47,7 @@ export async function issueSkillCredential(
   input: SkillCredentialInput,
 ): Promise<VerifiableCredential> {
   const issuanceDate = input.issuanceDate ?? new Date()
-  const expirationDate = input.expirationDate ?? new Date(issuanceDate.getTime() + ONE_YEAR_MS)
+  const expirationDate = input.expirationDate ?? new Date(issuanceDate.getTime() + SKILL_CREDENTIAL_VALIDITY_MS)
   return issuer.agent.createVerifiableCredential({
     credential: {
       '@context': [CREDENTIALS_CONTEXT],

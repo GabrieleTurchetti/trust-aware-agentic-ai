@@ -95,9 +95,22 @@ describe('extension params', () => {
     ])
   })
 
+  it('list the arbiters the agent accepts, as distinct DIDs', () => {
+    const arbiters = ['did:ethr:board', 'did:ethr:panel']
+    assert.deepEqual(extensionParamErrors({ ...fullParams('did:ethr:x'), acceptedArbiters: arbiters }), [])
+    assert.deepEqual(extensionParamErrors({ ...fullParams('did:ethr:x'), acceptedArbiters: [] }), [], 'an agent may accept none')
+    for (const acceptedArbiters of ['did:ethr:board', ['Consumer Arbitration Board'], ['did:ethr:board', 'did:ethr:board'], [7]]) {
+      assert.deepEqual(extensionParamErrors({ ...fullParams('did:ethr:x'), acceptedArbiters }), ['acceptedArbiters must be an array of distinct DIDs'], JSON.stringify(acceptedArbiters))
+    }
+  })
+
   it('are read back from a card, the optional ones only when well formed', () => {
     const card = withSsiExtension(baseCard('ITA'), fullParams('did:ethr:x'))
     assert.deepEqual(ssiExtensionOf(card)?.params, fullParams('did:ethr:x'))
+    const arbitrated = withSsiExtension(baseCard('ITA'), { ...fullParams('did:ethr:x'), acceptedArbiters: ['did:ethr:board'] })
+    assert.deepEqual(ssiExtensionOf(arbitrated)?.params.acceptedArbiters, ['did:ethr:board'])
+    const unreadable = withSsiExtension(baseCard('ITA'), { ...fullParams('did:ethr:x'), acceptedArbiters: ['board'] })
+    assert.equal(ssiExtensionOf(unreadable)?.params.acceptedArbiters, undefined)
     const malformed = withSsiExtension(baseCard('ITA'), { ...fullParams('did:ethr:x'), actions: { book: { constraints: {} } } })
     assert.equal(ssiExtensionOf(malformed)?.params.actions, undefined)
     assert.equal(ssiExtensionOf(malformed)?.params.callerRequirements, undefined)

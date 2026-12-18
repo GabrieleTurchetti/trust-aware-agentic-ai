@@ -12,7 +12,6 @@ import {
   createStatusChecker,
   credentialJwt,
   CREDENTIALS_CONTEXT,
-  DEFAULT_TRUST_THRESHOLDS,
   DELEGATION_CREDENTIAL_TYPE,
   type DelegatedRequest,
   type DelegationInput,
@@ -29,8 +28,6 @@ import {
   SpendingLedger,
   type StatusChecker,
   StatusListIssuer,
-  TRUST_THRESHOLD_CONSTRAINTS,
-  trustThresholdConstraints,
   type VerifiableCredential,
   verifyDelegationChain,
   type VerifyDelegationOptions,
@@ -49,7 +46,7 @@ const TRIP_CONSTRAINTS = {
   city: { rule: 'equal', type: 'string' },
   dates: { rule: 'within', type: 'dateRange' },
   maxAmount: { rule: 'max', type: 'money' },
-  ...TRUST_THRESHOLD_CONSTRAINTS,
+  refundable: { rule: 'equal', type: 'boolean' },
 } as const
 
 /** The schema the hotel agent publishes in its Agent Card. */
@@ -60,7 +57,7 @@ const MANDATE = {
   city: 'London',
   dates: { from: '2026-12-12', to: '2026-12-14' },
   maxAmount: eur(1000),
-  ...trustThresholdConstraints(DEFAULT_TRUST_THRESHOLDS),
+  refundable: true,
 }
 const HOTEL_BUDGET = { ...MANDATE, maxAmount: eur(450) }
 /** The reservation the assistant asks for: the hotel's offer, €390 for the two nights. */
@@ -402,8 +399,7 @@ describe('delegation chains on a local chain', { timeout: 180_000 }, () => {
       [{ ...HOTEL_BUDGET, maxAmount: eur(1200) }, REASON.delegationWidens, /maxAmount: €1,200 is above the parent's €1,000/],
       [{ ...HOTEL_BUDGET, city: 'Paris' }, REASON.delegationWidens, /city: Paris differs from the parent's London/],
       [{ ...HOTEL_BUDGET, dates: { from: '2026-12-10', to: '2026-12-14' } }, REASON.delegationWidens, /dates: .* is not within/],
-      [{ ...HOTEL_BUDGET, minTrustBooking: 0.3 }, REASON.delegationWidens, /minTrustBooking: 0\.3 is below the parent's 0\.7/],
-      [{ ...HOTEL_BUDGET, highValueAbove: eur(900) }, REASON.delegationWidens, /highValueAbove: €900 is above the parent's €500/],
+      [{ ...HOTEL_BUDGET, refundable: false }, REASON.delegationWidens, /refundable: false differs from the parent's true/],
       [(({ city: _c, ...rest }) => rest)(HOTEL_BUDGET), REASON.delegationWidens, /drops the constraint "city"/],
       [{ ...HOTEL_BUDGET, discount: 50 }, REASON.constraintsInvalid, /unknown constraint "discount"/],
       [{ ...HOTEL_BUDGET, maxAmount: { amount: 5000, currency: 'EUR', rule: 'min' } }, REASON.constraintsInvalid, /maxAmount: unexpected key "rule"/],
@@ -421,7 +417,7 @@ describe('delegation chains on a local chain', { timeout: 180_000 }, () => {
       [{ ...RESERVATION, maxAmount: eur(520) }, REASON.requestOutsideDelegation, /maxAmount: €520 is above the parent's €450/],
       [{ ...RESERVATION, city: 'Paris' }, REASON.requestOutsideDelegation, /city: Paris differs/],
       [{ ...RESERVATION, dates: { from: '2026-12-14', to: '2026-12-16' } }, REASON.requestOutsideDelegation, /is not within/],
-      [{ ...RESERVATION, minTrustBooking: 0.1 }, REASON.requestOutsideDelegation, /minTrustBooking: 0\.1 is below/],
+      [{ ...RESERVATION, refundable: false }, REASON.requestOutsideDelegation, /refundable: false differs/],
       [(({ maxAmount: _m, ...rest }) => rest)(RESERVATION), REASON.requestOutsideDelegation, /drops the constraint "maxAmount"/],
       [{ ...RESERVATION, upgrade: 'suite' }, REASON.constraintsInvalid, /unknown constraint "upgrade"/],
     ]
@@ -443,6 +439,74 @@ describe('delegation chains on a local chain', { timeout: 180_000 }, () => {
     const notADelegation = await verify([chain[0]!, credentialJwt(await forge('assistant', { id: did('hotel'), actions: ['hotel.reserve'] }))], request(chain))
     assert.equal(notADelegation.reason, REASON.delegationInvalid)
     assert.match(String(notADelegation.details?.message), /without a principal/)
+  })
+
+  describe('terms, and the arbiter of disputes', () => {
+    const BOARD = { did: 'did:ethr:development:0x1111111111111111111111111111111111111111', name: 'Consumer Arbitration Board' }
+    const PANEL = { did: 'did:ethr:development:0x2222222222222222222222222222222222222222', name: 'Travel Disputes Panel' }
+    let listed: string[]
+
+    before(async () => {
+      const root = await mandate({ terms: { arbiters: [BOARD, PANEL], mandateId: 'trip-1' } })
+      listed = jwts(root, await hotelDelegation(root, { terms: { arbiter: PANEL.did } }))
+    })
+
+    it('signs the terms with the rest of a delegation, and reads them back', () => {
+      const [root, leaf] = listed.map((jwt) => parseDelegation(jwt))
+      assert.ok(root?.ok && leaf?.ok)
+      assert.deepEqual(root.delegation.terms, { arbiters: [BOARD, PANEL], mandateId: 'trip-1' })
+      assert.deepEqual(leaf.delegation.terms, { arbiter: PANEL.did })
+      const plain = parseDelegation(chain[0]!)
+      assert.ok(plain.ok)
+      assert.equal(plain.delegation.terms, undefined, 'no terms, none read')
+    })
+
+    it('refuses terms that are not an object, when issuing and when reading', async () => {
+      await assert.rejects(mandate({ terms: ['arbiters'] as unknown as Record<string, unknown> }), /terms must be an object/)
+      const forged = credentialJwt(await forge('alice', { id: did('assistant'), onBehalfOf: did('alice'), actions: ACTIONS, constraints: MANDATE, terms: 'arbiter: Mallory' }))
+      assert.deepEqual(parseDelegation(forged), { ok: false, reason: 'invalid terms' })
+    })
+
+    it('accepts a chain whose last delegation names an arbiter that the root lists and the agent accepts', async () => {
+      const result = await verify(listed, request(listed), { acceptedArbiters: [BOARD.did, PANEL.did] })
+      assert.equal(result.ok, true, result.reason)
+      assert.equal(result.arbiter, PANEL.did)
+      assert.equal(result.details?.arbiter, PANEL.did)
+      const unchecked = await verify(listed, request(listed))
+      assert.equal(unchecked.ok, true)
+      assert.equal(unchecked.arbiter, undefined, 'without accepted arbiters, the agent checks no arbiter')
+    })
+
+    it('refuses a chain without an arbiter, with one the root does not list, or with one the agent does not accept', async () => {
+      const refused = async (links: string[], accepted: string[], message: RegExp) => {
+        const result = await verify(links, request(links), { acceptedArbiters: accepted })
+        assert.equal(result.reason, REASON.arbiterRefused)
+        assert.match(String(result.details?.message), message)
+      }
+      await refused(chain, [BOARD.did], /names no arbiter/)
+      await refused(listed, [BOARD.did], /not an arbiter this agent accepts/)
+      await refused(listed, [], /not an arbiter this agent accepts/)
+      const root = await mandate({ terms: { arbiters: [BOARD] } })
+      const elsewhere = jwts(root, await hotelDelegation(root, { terms: { arbiter: PANEL.did } }))
+      await refused(elsewhere, [BOARD.did, PANEL.did], /does not list .* among its arbiters/)
+      const bare = await mandate()
+      const unlisted = jwts(bare, await hotelDelegation(bare, { terms: { arbiter: BOARD.did } }))
+      await refused(unlisted, [BOARD.did], /root lists no arbiters/)
+    })
+
+    it('reserves nothing for a chain whose arbiter the agent refuses', async () => {
+      const ledger = new SpendingLedger()
+      const refused = await authorizeDelegatedRequest(a.hotel.actor, listed, request(listed), {
+        schemas: HOTEL_SCHEMAS,
+        statusChecker,
+        maxDepth: 2,
+        ledger,
+        acceptedArbiters: [BOARD.did],
+      })
+      assert.equal(refused.reason, REASON.arbiterRefused)
+      assert.equal(refused.reservation, undefined)
+      assert.deepEqual(ledger.status({ delegation: jwtHash(listed[1]!), limit: eur(450) }).reserved, eur(0))
+    })
   })
 
   describe('spending under the chain', () => {

@@ -304,13 +304,22 @@ describe('the Web of Trust on a local chain', { timeout: 180_000 }, () => {
       assert.equal(noPath.details?.score, 0)
     })
 
-    it('multiplies the issuer score by the behaviour factor of the agent', async () => {
-      const behaviour = async () => ({ factor: 0.5, rulings: [{ id: 'ruling-1', issuedAt: Date.now() - DAY }] })
-      const result = await verify(await skillCredential(a.tb, TOUR), TOUR, trustEvaluator(web(), { threshold: 0.7, behaviour }))
+    it('applies the rulings against the agent once, to the issuer score, and reads none for an issuer without a path', async () => {
+      const ruling = { rulingHash: `0x${'ab'.repeat(32)}`, arbiter: a.service.id.did, t: 1, factor: 0.5, publishedAt: Date.now() - DAY }
+      const asked: string[] = []
+      const rulings = async (agent: string, skill: string) => {
+        asked.push(`${agent} ${skill}`)
+        return { factor: 0.5, counted: [ruling], ignored: [] }
+      }
+      const result = await verify(await skillCredential(a.tb, TOUR), TOUR, trustEvaluator(web(), { threshold: 0.7, rulings }))
       assert.equal(result.reason, REASON.belowThreshold)
       assert.equal(result.details?.issuerScore, 0.888)
-      assert.equal(result.details?.behaviourFactor, 0.5)
+      assert.deepEqual(result.details?.rulings, [{ rulingHash: ruling.rulingHash, arbiter: ruling.arbiter, t: 1, factor: 0.5 }])
       assert.equal(result.details?.score, 0.444)
+      assert.deepEqual(asked, [`${a.holder.id.did} ${TOUR}`])
+      const noPath = await verify(await skillCredential(a.acme, HOTEL), HOTEL, trustEvaluator(web(), { threshold: 0.7, rulings }))
+      assert.equal(noPath.reason, REASON.noTrustPath)
+      assert.equal(asked.length, 1)
     })
 
     it('rejects a revoked credential before its issuer is scored', async () => {

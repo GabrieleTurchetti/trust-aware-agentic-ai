@@ -1,6 +1,7 @@
 /**
  * `npm run trip:setup`, on a chain started by the test: the contracts, the
- * actors' identities, the agents' Agent Card services and the deployment file.
+ * actors' identities, the agents' Agent Card services, the arbiter's
+ * credential and the deployment file.
  */
 import assert from 'node:assert/strict'
 import { existsSync, writeFileSync } from 'node:fs'
@@ -11,10 +12,14 @@ import {
   AGENT_CARD_SERVICE_TYPE,
   agentCardServices,
   createProvider,
+  CREDENTIAL_LIST_SERVICE_TYPE,
+  credentialJwt,
   HARDHAT_CHAIN_ID,
   hardhatAccount,
+  jwtHash,
   type LocalChain,
   resolveDidDocument,
+  RULING_REGISTRY_ABI,
   signJws,
   startLocalChain,
   STATUS_LIST_ABI,
@@ -22,6 +27,7 @@ import {
   verifyJws,
 } from 'trust-aware-agentic-ai'
 import { type World, setupWorld } from '../issuers/setup.js'
+import { ARBITER_CARD_PATH, arbiterCredentialsUrl, serveIssuersWeb } from '../issuers/web.js'
 import { openWorldActor } from '../world/actors.js'
 import { ACTOR_IDS, ACTORS, AGENT_IDS, agentBaseUrl, nameOfDid } from '../world/cast.js'
 import { readDeployment } from '../world/deployment.js'
@@ -51,7 +57,7 @@ describe('the setup', { timeout: 180_000 }, () => {
     )
   })
 
-  it('deploys the three contracts, bound to the registry, and writes the deployment', async () => {
+  it('deploys the four contracts, bound to the registry, and writes the deployment', async () => {
     assert.deepEqual(readDeployment(dataDir), world.deployment)
     const { network, contracts, deploymentGas } = world.deployment
     assert.deepEqual(network, { name: 'development', chainId: HARDHAT_CHAIN_ID, rpcUrl: chain!.rpcUrl, registry: contracts.registry })
@@ -62,10 +68,13 @@ describe('the setup', { timeout: 180_000 }, () => {
       for (const address of Object.values(contracts)) assert.notEqual(await provider.getCode(address), '0x')
       assert.equal(await new Contract(contracts.statusList, STATUS_LIST_ABI, provider).registry!(), contracts.registry)
       assert.equal(await new Contract(contracts.taskAnchor, TASK_ANCHOR_ABI, provider).registry!(), contracts.registry)
+      assert.equal(await new Contract(contracts.rulingRegistry, RULING_REGISTRY_ABI, provider).registry!(), contracts.registry)
     } finally {
       provider.destroy()
     }
+    assert.equal(Object.keys(contracts).length, 4)
     assert.ok(lines.some((line) => line.includes('TaskAnchor')))
+    assert.ok(lines.some((line) => line.includes('RulingRegistry')))
   })
 
   it("gives every actor the did:ethr of its Hardhat development account", () => {
@@ -83,6 +92,10 @@ describe('the setup', { timeout: 180_000 }, () => {
       assert.equal(ACTORS.staycheck.account, 20)
       // Funded with 10 ETH, less what StayCheck already spent on its own transactions.
       assert.ok((await provider.getBalance(staycheck.address)) >= parseEther('9'))
+      assert.equal(ACTORS.cpa.account, 21)
+      assert.ok((await provider.getBalance(hardhatAccount(ACTORS.cpa.account).address)) >= parseEther('9'))
+      assert.equal(ACTORS['hotel-d'].account, 22)
+      assert.ok((await provider.getBalance(hardhatAccount(ACTORS['hotel-d'].account).address)) >= parseEther('9'))
     } finally {
       provider.destroy()
     }
@@ -101,6 +114,43 @@ describe('the setup', { timeout: 180_000 }, () => {
     } finally {
       await assistant.actor.close()
     }
+  })
+
+  it("lists the arbiter's arbitration credential, from the Consumer Protection Authority, at the CredentialList service of its DID document", async () => {
+    const { arbiterCredential, dids, issuersWebPort } = world.deployment
+    assert.deepEqual([arbiterCredential.issuer, arbiterCredential.skill], ['cpa', 'arbitration'])
+    assert.ok(BigInt(arbiterCredential.serviceGas) > 0n)
+    const assistant = await openWorldActor(world.deployment, 'assistant')
+    const arbiter = await openWorldActor(world.deployment, 'arbiter')
+    try {
+      const document = await resolveDidDocument(assistant.actor, dids.arbiter)
+      const lists = (document.service ?? []).filter((s) => s.type === CREDENTIAL_LIST_SERVICE_TYPE).map((s) => s.serviceEndpoint)
+      assert.deepEqual(lists, [arbiterCredentialsUrl(issuersWebPort)])
+      const kept = (await arbiter.actor.agent.dataStoreORMGetVerifiableCredentials()).map((c) => jwtHash(credentialJwt(c.verifiableCredential)))
+      assert.deepEqual(kept, [arbiterCredential.hash])
+    } finally {
+      await assistant.actor.close()
+      await arbiter.actor.close()
+    }
+    assert.equal(ACTORS.arbiter.name, 'Consumer Arbitration Board')
+    assert.ok(lines.some((line) => line.includes('Consumer Protection Authority') && line.includes('CredentialList')))
+  })
+
+  it("serves the arbiter's card on the issuers' web: its name, its DID, the rule it applies and where its credential is listed", async () => {
+    const web = await serveIssuersWeb({ dataDir, port: 0 })
+    try {
+      const response = await fetch(`${web.url}${ARBITER_CARD_PATH}`)
+      assert.equal(response.status, 200)
+      assert.deepEqual(await response.json(), {
+        name: 'Consumer Arbitration Board',
+        did: world.deployment.dids.arbiter,
+        rules: ['overcharge-v1'],
+        credentials: arbiterCredentialsUrl(world.deployment.issuersWebPort),
+      })
+    } finally {
+      await web.close()
+    }
+    assert.ok(lines.some((line) => line.includes('publishes its card, with the rule it applies (overcharge-v1)')))
   })
 
   it("reopens an actor's database in another process, with its key", async () => {
@@ -125,7 +175,7 @@ describe('the setup', { timeout: 180_000 }, () => {
     writeFileSync(leftover, 'from the previous run')
     const second = await setupWorld({ rpcUrl: chain!.rpcUrl, dataDir: againDir, agentPorts: TEST_AGENT_PORTS.setup })
     assert.equal(existsSync(leftover), false)
-    for (const name of ['registry', 'statusList', 'taskAnchor'] as const) {
+    for (const name of ['registry', 'statusList', 'taskAnchor', 'rulingRegistry'] as const) {
       assert.notEqual(second.deployment.contracts[name], first.deployment.contracts[name])
     }
     assert.deepEqual(second.deployment.dids, first.deployment.dids)

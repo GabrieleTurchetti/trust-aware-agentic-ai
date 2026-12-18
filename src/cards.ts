@@ -84,6 +84,12 @@ export interface SsiExtensionParams {
   callerRequirements?: CallerRequirements
   /** The schema of each action the agent executes: the constraints a delegation may set, and how they narrow. */
   actions?: ActionSchemas
+  /**
+   * DIDs of the arbiters the agent accepts for disputes about its delegated
+   * actions. A chain for one of them must name one of these in the terms of
+   * its last delegation, among the arbiters its root lists (arbiters.ts).
+   */
+  acceptedArbiters?: string[]
 }
 
 export const SSI_EXTENSION_DESCRIPTION = 'DID binding, VP exchange and delegation chains'
@@ -122,13 +128,13 @@ const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
 const CALLER_REQUIREMENT_KEYS = ['signedRequests', 'delegatedActions', 'delegationFormats', 'maxDelegationDepth']
-const EXTENSION_PARAM_KEYS = ['did', 'credentialFormats', 'attestedSkills', 'callerRequirements', 'actions']
+const EXTENSION_PARAM_KEYS = ['did', 'credentialFormats', 'attestedSkills', 'callerRequirements', 'actions', 'acceptedArbiters']
 
 /**
  * What is wrong with (untrusted) extension params; empty when they are well
- * formed. `callerRequirements` and `actions` are optional, but when present
- * they must follow the extension's schema exactly, and every delegated action
- * must have a schema.
+ * formed. `callerRequirements`, `actions` and `acceptedArbiters` are
+ * optional, but when present they must follow the extension's schema
+ * exactly, and every delegated action must have a schema.
  */
 export function extensionParamErrors(params: unknown): string[] {
   if (!isObject(params)) return ['params must be an object']
@@ -138,6 +144,10 @@ export function extensionParamErrors(params: unknown): string[] {
   if (typeof params.did !== 'string' || !params.did.startsWith('did:')) errors.push('did must be a DID')
   if (!isStringArray(params.credentialFormats)) errors.push('credentialFormats must be an array of strings')
   if (!isStringArray(params.attestedSkills)) errors.push('attestedSkills must be an array of strings')
+  const arbiters = params.acceptedArbiters
+  if (arbiters !== undefined && (!isStringArray(arbiters) || !arbiters.every((did) => did.startsWith('did:')) || new Set(arbiters).size !== arbiters.length)) {
+    errors.push('acceptedArbiters must be an array of distinct DIDs')
+  }
   let actions: ActionSchemas | undefined
   if (params.actions !== undefined) {
     const validation = validateActionSchemas(params.actions)
@@ -172,8 +182,9 @@ export function extensionParamErrors(params: unknown): string[] {
 
 /**
  * The SSI extension declared by an (untrusted) card, if it names a DID.
- * Missing skill and format lists read as empty; `callerRequirements` and
- * `actions` are returned only if the params are well formed (see
+ * Missing skill and format lists read as empty; `callerRequirements`,
+ * `actions` and `acceptedArbiters` are returned only if the params are well
+ * formed (see
  * {@link extensionParamErrors}, which `verifyAgentCard` applies).
  */
 export function ssiExtensionOf(card: unknown): (AgentExtensionLike & { params: SsiExtensionParams }) | undefined {
@@ -192,6 +203,7 @@ export function ssiExtensionOf(card: unknown): (AgentExtensionLike & { params: S
       attestedSkills: isStringArray(params.attestedSkills) ? params.attestedSkills : [],
       ...(wellFormed && params.callerRequirements ? { callerRequirements: params.callerRequirements } : {}),
       ...(wellFormed && params.actions ? { actions: params.actions } : {}),
+      ...(wellFormed && params.acceptedArbiters ? { acceptedArbiters: [...params.acceptedArbiters] } : {}),
     },
   }
 }

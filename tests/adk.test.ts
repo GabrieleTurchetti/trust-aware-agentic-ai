@@ -17,6 +17,7 @@ import {
   collectCosignatures,
   createChallenge,
   createStatusChecker,
+  credentialJwt,
   ethereumAddressOf,
   EXTENSION_URI,
   fundAddress,
@@ -505,6 +506,91 @@ describe('ADK agents with the SSI extension', { timeout: 120_000 }, () => {
       assert.equal((await readTaskAnchor(booking.actor.provider, location, { identity: booking.id.did, taskId }))?.root, tree.root)
       const proof = proveNested(logged.taskLog, taskId, booking.id.did, airline.id.did, leafHash(confirmation))
       assert.equal(verifyNestedInclusion(leafHash(confirmation), proof, tree.root), true)
+    })
+  })
+
+  describe('the arbiter of disputes', () => {
+    const taskId = randomTaskId()
+    const BOARD = { did: 'did:ethr:development:0x1111111111111111111111111111111111111111', name: 'Consumer Arbitration Board' }
+    const PANEL = { did: 'did:ethr:development:0x2222222222222222222222222222222222222222', name: 'Travel Disputes Panel' }
+    const carrierAgent = new BookingAgent({ name: 'carrier', description: 'Books flights; disputes go to the Board' })
+    let carrier: TestActor
+    let served: SsiAgentServer
+    let arbitrated: SsiClient
+
+    /** D0 listing `listed` in its terms, and D1 to the carrier naming `arbiter` in its own. */
+    const chainNaming = async (listed: Array<typeof BOARD>, arbiter: string | undefined) => {
+      const d0 = await issueDelegation(alice.actor, {
+        issuer: alice.id.did,
+        subject: booking.id.did,
+        onBehalfOf: alice.id.did,
+        actions: ['flight.book'],
+        constraints: { traveller: 'Alice', maxAmount: eur(400) },
+        expirationDate: new Date(Date.now() + 24 * 3600 * 1000),
+        terms: { arbiters: listed },
+      })
+      const d1 = await issueDelegation(booking.actor, {
+        issuer: booking.id.did,
+        subject: carrier.id.did,
+        onBehalfOf: alice.id.did,
+        actions: ['flight.book'],
+        constraints: { traveller: 'Alice', maxAmount: eur(350) },
+        parent: d0,
+        taskId,
+        ...(arbiter ? { terms: { arbiter } } : {}),
+      })
+      return [credentialJwt(d0), credentialJwt(d1)]
+    }
+    /** Verifies the carrier (for a fresh nonce) and asks it to book under `chain`. */
+    const book = async (chain: string[]) => {
+      const agent = await arbitrated.verifyAgent(carrier.id.did, policy())
+      assert.equal(agent.accepted, true, agent.reason)
+      return arbitrated.send(agent, { data: actionData('flight.book', { traveller: 'Alice', maxAmount: eur(320) }, { offer: 'AZ-1' }), taskId, step: 'booking', delegations: chain })
+    }
+
+    before(async () => {
+      ;({ carrier } = await createActors(['carrier'], data.dir, setup!.network))
+      await fundAddress(setup!.deployer, ethereumAddressOf(carrier.id))
+      const carrierCredential = await issueSkillCredential(caa.actor, { issuer: caa.id.did, subject: carrier.id.did, skill: FLIGHT_SKILL })
+      served = await serveSsiAgent(carrierAgent, {
+        actor: carrier.actor,
+        identifier: carrier.id,
+        card: { ...CARD, name: 'Carrier agent' },
+        credentials: [carrierCredential],
+        callerRequirements: REQUIREMENTS,
+        actions: ACTIONS,
+        acceptedArbiters: [BOARD.did],
+        port: 0,
+      })
+      await addServiceEndpoint(carrier.actor, carrier.id.did, { id: `${carrier.id.did}#agent-card`, type: AGENT_CARD_SERVICE_TYPE, serviceEndpoint: served.cardUrl })
+      arbitrated = new SsiClient({ actor: booking.actor, identifier: booking.id })
+    })
+
+    after(async () => {
+      await served?.close()
+      if (carrier) await closeActors({ carrier })
+    })
+
+    it('publishes the arbiters it accepts in its signed card', async () => {
+      const agent = await arbitrated.verifyAgent(carrier.id.did, policy())
+      assert.equal(agent.accepted, true, agent.reason)
+      assert.deepEqual(ssiExtensionOf(agent.card)?.params.acceptedArbiters, [BOARD.did])
+    })
+
+    it('runs the agent under a chain that names an arbiter it accepts, and tells it which', async () => {
+      const booked = await book(await chainNaming([PANEL, BOARD], BOARD.did))
+      assert.equal(booked.error, undefined)
+      assert.equal(booked.response?.ok, true, String(booked.response?.reason))
+      assert.equal(carrierAgent.seen.at(-1)?.arbiter, BOARD.did)
+    })
+
+    it('refuses, before the agent runs, a chain without an arbiter, or with one it does not accept or the root does not list', async () => {
+      const runs = carrierAgent.seen.length
+      assert.match((await book(await chainNaming([PANEL, BOARD], PANEL.did))).error ?? '', /arbiter not accepted/)
+      assert.match((await book(await chainNaming([PANEL, BOARD], undefined))).error ?? '', /arbiter not accepted/)
+      assert.match((await book(await chainNaming([PANEL], BOARD.did))).error ?? '', /arbiter not accepted/)
+      assert.equal(carrierAgent.seen.length, runs, 'the agent never ran')
+      assert.deepEqual(served.ledger.status({ delegation: 'none', limit: eur(350) }).reserved, eur(0))
     })
   })
 

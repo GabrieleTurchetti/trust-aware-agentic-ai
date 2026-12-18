@@ -12,9 +12,16 @@
  *   "actions": ["hotel.reserve"],
  *   "constraints": { "city": "London", "maxAmount": { "amount": 450, "currency": "EUR" } },
  *   "parent": "<base64url SHA-256 of the parent delegation's JWT>",
- *   "taskId": "<the task the delegation is valid in>"
+ *   "taskId": "<the task the delegation is valid in>",
+ *   "terms": { "arbiter": "<DID of the arbiter of disputes>" }
  * }
  * ```
+ *
+ * Limits go in `constraints`, which every verifier checks and narrows along
+ * the chain. What is not a limit goes in the optional `terms`: a JSON object,
+ * signed with the rest, that the chain rules do not narrow. The parties read
+ * it; the library reads two of its keys, the arbiters of disputes (`arbiters`
+ * in the root, `arbiter` in the last delegation, arbiters.ts).
  *
  * The root of a chain (D0) has no parent and is signed by the principal
  * itself: its issuer is its `onBehalfOf`. Every other link is signed by the
@@ -47,10 +54,10 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import type { Actor } from './actor.js'
+import { chainArbiter } from './arbiters.js'
 import {
   ACTION_ID_PATTERN,
   type ActionSchemas,
-  type ConstraintSchema,
   type ConstraintSet,
   constraintSetErrors,
   constraintValueError,
@@ -62,7 +69,6 @@ import { CREDENTIALS_CONTEXT, credentialJwt, jwtHash } from './credentials.js'
 import type { CheckResult } from './events.js'
 import { resolveDidDocument } from './identity.js'
 import { fromBase64url } from './jws.js'
-import type { TrustThresholds } from './trust.js'
 import { REASON, type StatusChecker } from './verification.js'
 
 export const DELEGATION_CREDENTIAL_TYPE = 'DelegationCredential'
@@ -80,46 +86,6 @@ const isString = (value: unknown): value is string => typeof value === 'string' 
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
-
-// ---------------------------------------------------------------------------
-// Trust thresholds as constraints
-// ---------------------------------------------------------------------------
-
-/**
- * The fields of a mandate that carry the principal's trust thresholds, and
- * how they narrow: the high-value amount can only go down (`max`), the
- * minimum scores only up (`min`), so no link can weaken them.
- */
-export const TRUST_THRESHOLD_CONSTRAINTS: Readonly<Record<string, ConstraintSchema>> = {
-  highValueAbove: { rule: 'max', type: 'money' },
-  minTrustQuote: { rule: 'min', type: 'number' },
-  minTrustBooking: { rule: 'min', type: 'number' },
-  minTrustHighValue: { rule: 'min', type: 'number' },
-}
-
-/** Thresholds written as the constraints of a mandate. */
-export function trustThresholdConstraints(thresholds: TrustThresholds): ConstraintSet {
-  return {
-    highValueAbove: { ...thresholds.highValueAbove },
-    minTrustQuote: thresholds.quote,
-    minTrustBooking: thresholds.booking,
-    minTrustHighValue: thresholds.highValue,
-  }
-}
-
-/** The thresholds a set of constraints sets; fields that are absent or mistyped are left out. */
-export function trustThresholdsOf(constraints: Record<string, unknown>): Partial<TrustThresholds> {
-  const number = (field: string) => (constraintValueError('number', constraints[field]) ? undefined : (constraints[field] as number))
-  const thresholds: Partial<TrustThresholds> = {}
-  const quote = number('minTrustQuote')
-  const booking = number('minTrustBooking')
-  const highValue = number('minTrustHighValue')
-  if (quote !== undefined) thresholds.quote = quote
-  if (booking !== undefined) thresholds.booking = booking
-  if (highValue !== undefined) thresholds.highValue = highValue
-  if (!constraintValueError('money', constraints.highValueAbove)) thresholds.highValueAbove = { ...(constraints.highValueAbove as Money) }
-  return thresholds
-}
 
 // ---------------------------------------------------------------------------
 // Issuing and reading delegations
@@ -140,11 +106,16 @@ export interface DelegationInput {
   parent?: VerifiableCredential | string
   /** The task the delegation is valid in. */
   taskId?: string
+  /** What is not a limit, e.g. the arbiters of disputes: signed, never narrowed by the chain rules. */
+  terms?: DelegationTerms
   issuanceDate?: Date
   /** Defaults to one hour after the issuance date, or the parent's expiry if sooner. */
   expirationDate?: Date
   credentialStatus?: CredentialStatusReference
 }
+
+/** The signed terms of a delegation: a JSON object. */
+export type DelegationTerms = Record<string, unknown>
 
 /** A delegation read from its signed JWT. */
 export interface Delegation {
@@ -162,6 +133,8 @@ export interface Delegation {
   constraints: Record<string, unknown>
   parent?: string
   taskId?: string
+  /** As signed; absent when the delegation has none. */
+  terms?: DelegationTerms
   /** Start of validity (`nbf`), ms since the epoch. */
   issuedAt: number
   /** End of validity (`exp`), ms since the epoch. */
@@ -197,6 +170,7 @@ export function parseDelegation(jwt: string): DelegationParse {
   if (!isObject(subject.constraints)) return { ok: false, reason: 'delegation without constraints' }
   if (subject.parent !== undefined && !isString(subject.parent)) return { ok: false, reason: 'invalid parent reference' }
   if (subject.taskId !== undefined && !isString(subject.taskId)) return { ok: false, reason: 'invalid task id' }
+  if (subject.terms !== undefined && !isObject(subject.terms)) return { ok: false, reason: 'invalid terms' }
   if (typeof payload.nbf !== 'number') return { ok: false, reason: 'delegation without issuance date' }
   if (typeof payload.exp !== 'number') return { ok: false, reason: 'delegation without expiry' }
   return {
@@ -211,6 +185,7 @@ export function parseDelegation(jwt: string): DelegationParse {
       constraints: subject.constraints,
       ...(subject.parent !== undefined ? { parent: subject.parent as string } : {}),
       ...(subject.taskId !== undefined ? { taskId: subject.taskId as string } : {}),
+      ...(subject.terms !== undefined ? { terms: subject.terms as DelegationTerms } : {}),
       issuedAt: payload.nbf * 1000,
       expiresAt: payload.exp * 1000,
       credential,
@@ -241,6 +216,7 @@ export async function issueDelegation(delegator: Actor, input: DelegationInput):
   else if (new Set(actions).size !== actions.length) errors.push('duplicate actions')
   if (!isObject(input.constraints)) errors.push('constraints must be an object')
   if (input.taskId !== undefined && !isString(input.taskId)) errors.push('the task id must be a non-empty string')
+  if (input.terms !== undefined && !isObject(input.terms)) errors.push('terms must be an object')
   const parent = parentOf(input)
   const issuanceDate = input.issuanceDate ?? new Date()
   let expirationDate = input.expirationDate ?? new Date(issuanceDate.getTime() + DEFAULT_DELEGATION_TTL_MS)
@@ -269,6 +245,7 @@ export async function issueDelegation(delegator: Actor, input: DelegationInput):
         constraints: structuredClone(input.constraints),
         ...(parent ? { parent: parent.hash } : {}),
         ...(input.taskId !== undefined ? { taskId: input.taskId } : {}),
+        ...(input.terms !== undefined ? { terms: structuredClone(input.terms) } : {}),
       },
       ...(input.credentialStatus ? { credentialStatus: input.credentialStatus } : {}),
     },
@@ -508,6 +485,13 @@ export interface VerifyDelegationOptions {
   clockSkewSeconds?: number
   /** Clock (ms since the epoch), for tests. */
   now?: number
+  /**
+   * DIDs of the arbiters the verifier accepts for disputes about its actions,
+   * as its Agent Card publishes them. When given, the last delegation must
+   * name one of them in its terms, among the arbiters its root lists
+   * ({@link chainArbiter}).
+   */
+  acceptedArbiters?: readonly string[]
 }
 
 export interface DelegationVerification extends CheckResult {
@@ -515,6 +499,8 @@ export interface DelegationVerification extends CheckResult {
   chain?: Delegation[]
   /** The principal on whose behalf the request is made, when accepted. */
   principal?: string
+  /** The arbiter of disputes the chain names, when the verifier checked it (`acceptedArbiters`). */
+  arbiter?: string
 }
 
 /** Verifies the signature of a delegation JWT with its issuer's current key, then reads it. */
@@ -598,7 +584,9 @@ function describe(link: Delegation) {
  *    (actions, expiry, constraints);
  * 7. the action is delegated by the last delegation, and the request's
  *    parameters narrow its constraints;
- * 8. no link is revoked.
+ * 8. with `acceptedArbiters`: the last delegation names an arbiter that the
+ *    root lists and the verifier accepts;
+ * 9. no link is revoked.
  *
  * Spending is checked separately, see {@link authorizeDelegatedRequest}.
  */
@@ -695,7 +683,15 @@ export async function verifyDelegationChain(
   const outside = narrowingErrors(schema, leaf.constraints, request.constraints)
   if (outside.length > 0) return fail(REASON.requestOutsideDelegation, { errors: outside })
 
-  // 8. Revocation.
+  // 8. The arbiter of disputes.
+  let arbiter: string | undefined
+  if (options.acceptedArbiters !== undefined) {
+    const named = chainArbiter(links, options.acceptedArbiters)
+    if (!named.ok) return fail(REASON.arbiterRefused, { message: named.message, accepted: [...options.acceptedArbiters] })
+    arbiter = named.arbiter
+  }
+
+  // 9. Revocation.
   const revoked = await statusFailure(verifier, links, options.statusChecker)
   if (revoked) return fail(revoked.reason, revoked.details)
 
@@ -703,9 +699,10 @@ export async function verifyDelegationChain(
     ok: true,
     reason: REASON.delegationVerified,
     durationMs: elapsed(),
-    details: { action: request.action, principal: root.onBehalfOf, chain: links.map(describe) },
+    details: { action: request.action, principal: root.onBehalfOf, chain: links.map(describe), ...(arbiter ? { arbiter } : {}) },
     chain: links,
     principal: root.onBehalfOf,
+    ...(arbiter ? { arbiter } : {}),
   }
 }
 

@@ -5,6 +5,7 @@ import type { DIDDocument, IIdentifier, IKey, IService } from '@veramo/core-type
 import { KmsEthereumSigner } from '@veramo/did-provider-ethr'
 import { computeAddress, getAddress, HDNodeWallet, isHexString, type Signer } from 'ethers'
 import { type Actor, ethrProviderName } from './actor.js'
+import { HARDHAT_CHAIN_ID } from './chain.js'
 
 /**
  * Hardhat's default development mnemonic. It is public: the keys derived
@@ -38,6 +39,39 @@ export function hardhatAccount(index: number): DevelopmentAccount {
   return { index, address: wallet.address, privateKey: wallet.privateKey, publicKey: wallet.signingKey.compressedPublicKey }
 }
 
+/** How many development accounts {@link isHardhatDevelopmentKey} recognizes: #0 to #99. */
+export const RECOGNIZED_DEVELOPMENT_ACCOUNTS = 100
+
+let developmentAccounts: { keys: Set<string>; addresses: Set<string> } | undefined
+
+function recognizedDevelopmentAccounts(): { keys: Set<string>; addresses: Set<string> } {
+  if (!developmentAccounts) {
+    const accounts = Array.from({ length: RECOGNIZED_DEVELOPMENT_ACCOUNTS }, (_, i) => hardhatAccount(i))
+    developmentAccounts = {
+      keys: new Set(accounts.map((account) => account.privateKey.toLowerCase())),
+      addresses: new Set(accounts.map((account) => account.address)),
+    }
+  }
+  return developmentAccounts
+}
+
+/** `true` for the private key of one of the first {@link RECOGNIZED_DEVELOPMENT_ACCOUNTS} Hardhat development accounts. */
+export function isHardhatDevelopmentKey(privateKey: string): boolean {
+  return recognizedDevelopmentAccounts().keys.has(privateKey.toLowerCase())
+}
+
+/**
+ * Refuses a chain other than the local Hardhat chain (31337) for keys derived
+ * from Hardhat's public mnemonic: anybody can derive them.
+ */
+export function assertDevelopmentChain(chainId: number): void {
+  if (chainId !== HARDHAT_CHAIN_ID) {
+    throw new Error(
+      `keys derived from Hardhat's public mnemonic are refused on chain ${chainId}: they are for the local chain (${HARDHAT_CHAIN_ID}) only`,
+    )
+  }
+}
+
 export interface CreateIdentityOptions {
   alias?: string
   /**
@@ -54,11 +88,13 @@ export interface CreateIdentityOptions {
  * management system and never leaves it, unless a private key is given to
  * import. Creation is free: an ERC-1056 identity exists implicitly, the
  * registry is only written to when the document changes (keys, services,
- * owner).
+ * owner). A key of a Hardhat development account is refused unless the
+ * actor's network is the local chain (chain id 31337).
  */
 export async function createIdentity(actor: Actor, options: CreateIdentityOptions = {}): Promise<IIdentifier> {
   const { privateKey } = options
   if (privateKey !== undefined && !isHexString(privateKey, 32)) throw new Error('the private key must be 0x followed by 64 hex digits')
+  if (privateKey !== undefined && isHardhatDevelopmentKey(privateKey)) assertDevelopmentChain(actor.ethr.chainId)
   return actor.agent.didManagerCreate({
     provider: ethrProviderName(actor.ethr.name),
     alias: options.alias,
@@ -86,8 +122,11 @@ export function ethereumAddressOf(identifier: IIdentifier): string {
  * An ethers `Signer` for the identifier's controller key: transactions are
  * signed inside the actor's key management system, and sent through the
  * actor's own chain connection. The controller address pays for them.
+ * Refuses a key derived from Hardhat's public mnemonic unless the actor's
+ * chain is the local one (31337), whoever imported it.
  */
 export function ethereumSigner(actor: Actor, identifier: IIdentifier): Signer {
+  if (recognizedDevelopmentAccounts().addresses.has(ethereumAddressOf(identifier))) assertDevelopmentChain(actor.ethr.chainId)
   return new KmsEthereumSigner(controllerKey(identifier), { agent: actor.agent }, actor.provider)
 }
 

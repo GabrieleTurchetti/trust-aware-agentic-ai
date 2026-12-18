@@ -21,6 +21,7 @@ import type { CredentialStatusReference, VerifiableCredential } from '@veramo/co
 import { decodeCredentialToObject, extractIssuer } from '@veramo/utils'
 import type { Actor } from './actor.js'
 import { CREDENTIALS_CONTEXT, credentialJwt, jwtHash } from './credentials.js'
+import { fetchJsonDocument, serviceUrls } from './fetchjson.js'
 import { resolveDidDocument } from './identity.js'
 import { fromBase64url } from './jws.js'
 
@@ -185,26 +186,6 @@ export interface DidServiceSourceOptions {
   fetch?: typeof fetch
 }
 
-async function readLimited(response: Response, maxBytes: number): Promise<string> {
-  const declared = Number(response.headers.get('content-length'))
-  if (Number.isFinite(declared) && declared > maxBytes) throw new Error(`the list is larger than ${maxBytes} bytes`)
-  if (!response.body) return ''
-  const reader = response.body.getReader()
-  const chunks: Uint8Array[] = []
-  let size = 0
-  for (;;) {
-    const { done, value } = await reader.read()
-    if (done) break
-    size += value.byteLength
-    if (size > maxBytes) {
-      await reader.cancel()
-      throw new Error(`the list is larger than ${maxBytes} bytes`)
-    }
-    chunks.push(value)
-  }
-  return Buffer.concat(chunks).toString('utf8')
-}
-
 /**
  * Reads an issuer's endorsements from the `EndorsementList` services of its
  * DID document, resolved through the verifier's own resolver. Each list is
@@ -220,26 +201,16 @@ export class DidServiceEndorsementSource implements EndorsementSource {
     const problems: string[] = []
     let urls: string[]
     try {
-      const document = await resolveDidDocument(this.verifier, issuer)
-      urls = (document.service ?? []).flatMap((s) =>
-        s.type === ENDORSEMENT_LIST_SERVICE_TYPE && typeof s.serviceEndpoint === 'string' ? [s.serviceEndpoint] : [],
-      )
+      urls = serviceUrls(await resolveDidDocument(this.verifier, issuer), ENDORSEMENT_LIST_SERVICE_TYPE)
     } catch (e) {
       return { endorsements: [], problems: [`DID resolution failed: ${(e as Error).message}`] }
     }
     const endorsements: string[] = []
-    const fetchImpl = this.options.fetch ?? fetch
     for (const url of urls) {
       try {
-        const response = await fetchImpl(url, {
-          redirect: 'error',
-          headers: { accept: 'application/json' },
-          signal: AbortSignal.timeout(this.options.timeoutMs ?? 3000),
-        })
-        if (!response.ok) throw new Error(`HTTP ${response.status}`)
-        const document = JSON.parse(await readLimited(response, this.options.maxBytes ?? 256 * 1024)) as Partial<EndorsementListDocument>
-        if (!Array.isArray(document.endorsements)) throw new Error('no endorsements array')
-        endorsements.push(...document.endorsements.filter((e): e is string => typeof e === 'string'))
+        const listed = ((await fetchJsonDocument(url, this.options)) as Partial<EndorsementListDocument> | null)?.endorsements
+        if (!Array.isArray(listed)) throw new Error('no endorsements array')
+        endorsements.push(...listed.filter((e): e is string => typeof e === 'string'))
       } catch (e) {
         problems.push(`endorsement list ${url} unavailable: ${(e as Error).message}`)
       }
