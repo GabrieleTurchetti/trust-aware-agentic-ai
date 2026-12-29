@@ -15,6 +15,7 @@
   "scripts": {
     "compile": "hardhat compile",
     "test": "npm run -s compile && node --import tsx --test --test-concurrency=1 \"tests/**/*.test.ts\"",
+    "verify-evidence": "tsx scripts/verify-evidence.ts",
     "typecheck": "tsc --noEmit",
     "lint": "eslint"
   },

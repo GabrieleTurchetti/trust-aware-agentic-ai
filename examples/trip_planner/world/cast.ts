@@ -7,17 +7,13 @@
  * refundable, a refundable walking tour up to €80, and the total in pounds.
  * Four agents do the work; three cheaper rivals are found too. Two are
  * rejected; the third, Hotel Agent C, may quote, but its score is below the
- * bar of the hotel, so it cannot be booked. Hotel Agent D, certified by the
- * same Hotel Registry as the Hotel Reservation Agent, asks more for its room:
- * it is booked only when the Hotel Reservation Agent is out, after a ruling
- * against it. Ten issuers form the Web of Trust behind the agents'
- * credentials. The Consumer Arbitration Board settles
- * disputes, with an arbitration credential from an eleventh issuer, the
- * Consumer Protection Authority.
+ * bar of the hotel, so it cannot be booked. Ten issuers form the Web of Trust
+ * behind the agents' credentials.
  *
  * Every key is a Hardhat development account, derived from Hardhat's public
  * mnemonic: anybody can derive them, so they must never be used outside the
- * local chain. Account #0 deploys the contracts; the actors use #1 to #22.
+ * local chain. Account #0 deploys the contracts; the actors use #1 to #20,
+ * except #3.
  */
 
 export const SKILL = {
@@ -25,16 +21,12 @@ export const SKILL = {
   hotel: 'hotel-booking',
   tour: 'tour-booking',
   currency: 'currency-conversion',
-  /** The skill of arbiters (ARBITRATION_SKILL in the library). */
-  arbitration: 'arbitration',
 } as const
 
 export type Skill = (typeof SKILL)[keyof typeof SKILL]
-/** The skills of the agents: every skill but arbitration. */
-export type AgentSkill = Exclude<Skill, typeof SKILL.arbitration>
 
 export type PersonId = 'alice'
-export type AgentId = 'flight' | 'hotel' | 'currency' | 'tours' | 'flight-b' | 'hotel-b' | 'hotel-c' | 'hotel-d'
+export type AgentId = 'flight' | 'hotel' | 'currency' | 'tours' | 'flight-b' | 'hotel-b' | 'hotel-c'
 export type IssuerId =
   | 'caa'
   | 'nta'
@@ -46,12 +38,9 @@ export type IssuerId =
   | 'financial-authority'
   | 'acme'
   | 'staycheck'
-  | 'cpa'
-/** The arbiters of the world: one, the Consumer Arbitration Board. */
-export type ArbiterId = 'arbiter'
-export type ActorId = PersonId | 'assistant' | ArbiterId | AgentId | IssuerId
+export type ActorId = PersonId | 'assistant' | AgentId | IssuerId
 
-export type Role = 'person' | 'assistant' | 'arbiter' | 'agent' | 'issuer'
+export type Role = 'person' | 'assistant' | 'agent' | 'issuer'
 
 export interface ActorProfile {
   id: ActorId
@@ -65,21 +54,19 @@ export interface AgentProfile extends ActorProfile {
   role: 'agent'
   /** One line for the Agent Card. */
   description: string
-  skill: AgentSkill
+  skill: Skill
   /** A cheaper agent that the trust layer must keep from booking. */
   rival: boolean
-  /** The arbiters it accepts for disputes about its bookings, published in its Agent Card. */
-  acceptedArbiters: readonly ArbiterId[]
 }
 
 const agent = (
   id: AgentId,
   name: string,
   account: number,
-  skill: AgentSkill,
+  skill: Skill,
   description: string,
   rival = false,
-): AgentProfile => ({ id, name, role: 'agent', account, skill, description, rival, acceptedArbiters: ['arbiter'] })
+): AgentProfile => ({ id, name, role: 'agent', account, skill, description, rival })
 
 export const AGENTS: Readonly<Record<AgentId, AgentProfile>> = {
   flight: agent('flight', 'Flight Booking Agent', 4, SKILL.flight, 'Books return flights to London'),
@@ -89,7 +76,6 @@ export const AGENTS: Readonly<Record<AgentId, AgentProfile>> = {
   'flight-b': agent('flight-b', 'Flight Agent B', 8, SKILL.flight, 'Cheap flights to London', true),
   'hotel-b': agent('hotel-b', 'Hotel Agent B', 9, SKILL.hotel, 'Cheap rooms in London', true),
   'hotel-c': agent('hotel-c', 'Hotel Agent C', 10, SKILL.hotel, 'Guild-certified rooms in London', true),
-  'hotel-d': agent('hotel-d', 'Hotel Agent D', 22, SKILL.hotel, 'Reserves rooms in Covent Garden, London'),
 }
 
 export const ISSUERS: Readonly<Record<IssuerId, ActorProfile>> = {
@@ -103,13 +89,11 @@ export const ISSUERS: Readonly<Record<IssuerId, ActorProfile>> = {
   'financial-authority': { id: 'financial-authority', name: 'Financial Authority', role: 'issuer', account: 18 },
   acme: { id: 'acme', name: 'Acme Certifications', role: 'issuer', account: 19 },
   staycheck: { id: 'staycheck', name: 'StayCheck', role: 'issuer', account: 20 },
-  cpa: { id: 'cpa', name: 'Consumer Protection Authority', role: 'issuer', account: 21 },
 }
 
 export const ACTORS: Readonly<Record<ActorId, ActorProfile>> = {
   alice: { id: 'alice', name: 'Alice', role: 'person', account: 1 },
   assistant: { id: 'assistant', name: 'AI Assistant', role: 'assistant', account: 2 },
-  arbiter: { id: 'arbiter', name: 'Consumer Arbitration Board', role: 'arbiter', account: 3 },
   ...AGENTS,
   ...ISSUERS,
 }
@@ -133,15 +117,12 @@ export const ACTOR_IDS = Object.keys(ACTORS) as ActorId[]
 
 /**
  * The AI Assistant's trust anchors: the issuers it trusts directly, each for
- * some skills. An anchor scores 1 within its skills. The Consumer Protection
- * Authority is an anchor for arbitration only: the assistant's trust in an
- * arbiter is its score, for arbitration, of the arbiter's credential issuer.
+ * some skills. An anchor scores 1 within its skills.
  */
 export const ASSISTANT_ANCHORS: Readonly<Partial<Record<IssuerId, readonly Skill[]>>> = {
   caa: [SKILL.flight],
   nta: [SKILL.hotel, SKILL.tour],
   'central-bank': [SKILL.currency],
-  cpa: [SKILL.arbitration],
 }
 
 /** An `EndorsementCredential`: the endorser vouches for the endorsed issuer, for some skills. */
@@ -164,7 +145,7 @@ export const ENDORSEMENTS: readonly EndorsementSpec[] = [
   { endorser: 'staycheck', endorsed: 'acme', scope: [SKILL.hotel], weight: 1 },
 ]
 
-/** Who issues each agent's skill credential; the Civil Aviation Authority revokes Flight Agent B's. The Hotel Registry certifies two hotels. */
+/** Who issues each agent's skill credential; the Civil Aviation Authority revokes Flight Agent B's. */
 export const SKILL_CREDENTIALS: Readonly<Record<AgentId, { issuer: IssuerId; revoked?: boolean }>> = {
   flight: { issuer: 'caa' },
   hotel: { issuer: 'hotel-registry' },
@@ -173,24 +154,7 @@ export const SKILL_CREDENTIALS: Readonly<Record<AgentId, { issuer: IssuerId; rev
   'flight-b': { issuer: 'caa', revoked: true },
   'hotel-b': { issuer: 'acme' },
   'hotel-c': { issuer: 'city-hotels-guild' },
-  'hotel-d': { issuer: 'hotel-registry' },
 }
-
-/**
- * The Consumer Arbitration Board's skill credential, from the Consumer
- * Protection Authority: it lists it at the `CredentialList` service of its DID
- * document, where any verifier finds it from the Board's address in a ruling
- * record. The assistant trusts the Board t = 1 (an anchor's credential).
- */
-export const ARBITER_CREDENTIAL = { holder: 'arbiter', issuer: 'cpa', skill: SKILL.arbitration } as const
-
-/**
- * The arbiters the AI Assistant proposes for Alice's mandates, in order of
- * preference: its configuration. Alice reads them in one sentence of her
- * mandate and signs them with the rest; each agent is then engaged under the
- * first of them that it accepts.
- */
-export const ASSISTANT_ARBITERS: readonly ArbiterId[] = ['arbiter']
 
 /** The score of every issuer for its skill, as the AI Assistant sees it. */
 export const EXPECTED_ISSUER_SCORES: Readonly<Record<IssuerId, { skill: Skill; score: number }>> = {
@@ -204,7 +168,6 @@ export const EXPECTED_ISSUER_SCORES: Readonly<Record<IssuerId, { skill: Skill; s
   'city-hotels-guild': { skill: SKILL.hotel, score: 0.63 },
   acme: { skill: SKILL.hotel, score: 0 },
   staycheck: { skill: SKILL.hotel, score: 0 },
-  cpa: { skill: SKILL.arbitration, score: 1 },
 }
 
 /** What the AI Assistant must decide about each agent, and why. */
@@ -216,10 +179,9 @@ export const EXPECTED_DECISIONS: Readonly<Record<AgentId, { accepted: boolean; r
   'flight-b': { accepted: false, reason: 'revoked credential' },
   'hotel-b': { accepted: false, reason: 'no trust path', score: 0 },
   'hotel-c': { accepted: false, reason: 'trust score below threshold', score: 0.63 },
-  'hotel-d': { accepted: true, reason: 'accepted', score: 0.9 },
 }
 
-/** Ports of the agents in the demo: 9401 to 9408. */
+/** Ports of the agents in the demo: 9401 to 9407. */
 export const DEMO_AGENT_PORTS: Readonly<Record<AgentId, number>> = {
   flight: 9401,
   hotel: 9402,
@@ -228,7 +190,6 @@ export const DEMO_AGENT_PORTS: Readonly<Record<AgentId, number>> = {
   'flight-b': 9405,
   'hotel-b': 9406,
   'hotel-c': 9407,
-  'hotel-d': 9408,
 }
 
 /** Port of the issuers' web, which hosts their lists of endorsements, in the demo. */

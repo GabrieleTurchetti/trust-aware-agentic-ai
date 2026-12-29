@@ -25,8 +25,8 @@
  * price as `maxAmount`, the offer's days, and the pins `offerId` and
  * `agent`), the root's expiry and its status entry (revoking the mandate
  * revokes the approvals), and terms that name the root it narrows
- * (`narrows`), the mandate, the part and the arbiters. An agent books once
- * per D0′: its hash is the key of the booking.
+ * (`narrows`), the mandate and the part. An agent books once per D0′: its
+ * hash is the key of the booking.
  */
 import {
   assessPerAgent,
@@ -42,7 +42,6 @@ import {
   formatMoney,
   issueDelegation,
   jwtHash,
-  type MandateArbiter,
   type Money,
   parseDelegation,
   type RiskLevel,
@@ -81,8 +80,6 @@ export interface ApprovalTerms {
   mandateId: string
   component: Service
   required: boolean
-  /** The arbiters of the root. */
-  arbiters: MandateArbiter[]
 }
 
 /** One approval Alice signed. */
@@ -325,7 +322,6 @@ export async function approvePlan(
       mandateId: plan.mandateId,
       component: booking.component,
       required: terms.required,
-      arbiters: structuredClone(terms.arbiters ?? []),
     }
     const credential = await issueDelegation(alice.actor, {
       issuer: alice.identifier.did,

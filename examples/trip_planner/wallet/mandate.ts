@@ -2,14 +2,13 @@
  * Alice's wallet: it holds her key, and signs nothing without her consent.
  *
  * The AI Assistant asks for a mandate by sending its facts: the delegate;
- * the traveller, the city and the days of the trip; its context; its parts
- * (components), each a booking with its cap and whether it may be
- * non-refundable, or the quote of the total in another currency; and the
- * arbiters of disputes, in the assistant's order. The wallet checks them
- * against what it knows how to show, computes the level of risk of each
- * booking itself, with the rule of the library (it never takes a level from
- * the assistant), and shows Alice the facts as sentences, with a fixed
- * template filled from the fields only, never from text written by the
+ * the traveller, the city and the days of the trip; its context; and its
+ * parts (components), each a booking with its cap and whether it may be
+ * non-refundable, or the quote of the total in another currency. The wallet
+ * checks them against what it knows how to show, computes the level of risk
+ * of each booking itself, with the rule of the library (it never takes a
+ * level from the assistant), and shows Alice the facts as sentences, with a
+ * fixed template filled from the fields only, never from text written by the
  * assistant or its language model. The technical details (the points, the
  * bars, the constraints) are shown on request.
  *
@@ -19,11 +18,10 @@
  * key: each with its own actions and constraints (traveller, city, its days,
  * its cap as `maxAmount`, and `refundable: true` unless she accepts a
  * non-refundable booking), and signed terms for the rest: the id the roots
- * share, the part, whether the trip needs it, the arbiters, the risk and the
- * technical details. An agent thus sees the root of its own booking only.
- * The roots share one entry of Alice's on-chain status list, so that one
- * transaction revokes the whole mandate. The arbiters are shown under the
- * names of her own address book, and an arbiter it does not know is refused.
+ * share, the part, whether the trip needs it, the risk and the technical
+ * details. An agent thus sees the root of its own booking only. The roots
+ * share one entry of Alice's on-chain status list, so that one transaction
+ * revokes the whole mandate.
  */
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
@@ -45,8 +43,6 @@ import {
   issueDelegation,
   jwtHash,
   type LevelOverride,
-  type MandateArbiter,
-  mandateArbitersErrors,
   type Money,
   type RiskLevel,
   riskFactsErrors,
@@ -72,8 +68,6 @@ export interface MandateRequest {
   components: ComponentRequest[]
   /** How long the mandate is valid, in days. */
   validityDays: number
-  /** The arbiters of disputes about the bookings, in order of preference. */
-  arbiters: MandateArbiter[]
 }
 
 export interface ComponentRequest {
@@ -104,8 +98,6 @@ export interface RootTerms {
   mandateId: string
   component: Component
   required: boolean
-  /** Bookings: the arbiters of disputes, in order of preference. */
-  arbiters?: MandateArbiter[]
   /** Bookings: the facts Alice confirmed, the points, the levels and her override. */
   risk?: BookingRisk
   technical: TechnicalTerms
@@ -134,7 +126,7 @@ export const MAX_REVIEW_ROUNDS = 10
 /** Text values are short and plain, so that a value cannot pass for another line of the mandate. */
 const PLAIN_TEXT = /^[\p{L}\p{N}][\p{L}\p{N} .,'’()-]{0,63}$/u
 
-const REQUEST_KEYS = ['delegate', 'traveller', 'city', 'dates', 'context', 'components', 'validityDays', 'arbiters']
+const REQUEST_KEYS = ['delegate', 'traveller', 'city', 'dates', 'context', 'components', 'validityDays']
 const COMPONENT_KEYS = ['component', 'required', 'dates', 'cap', 'nonRefundableAllowed']
 
 const isObject = (value: unknown): value is Record<string, unknown> =>
@@ -189,12 +181,6 @@ export function mandateRequestErrors(value: unknown): string[] {
   if (typeof days !== 'number' || !Number.isInteger(days) || days < 1 || days > MAX_VALIDITY_DAYS) {
     errors.push(`validityDays must be a whole number of days from 1 to ${MAX_VALIDITY_DAYS}`)
   }
-  errors.push(...mandateArbitersErrors(value.arbiters).map((e) => `arbiters: ${e}`))
-  if (Array.isArray(value.arbiters)) {
-    for (const arbiter of value.arbiters as Array<{ name?: unknown }>) {
-      if (typeof arbiter?.name === 'string' && !PLAIN_TEXT.test(arbiter.name)) errors.push('arbiters: an arbiter name must be a short plain text')
-    }
-  }
   return errors
 }
 
@@ -223,7 +209,7 @@ export function plannedRoots(request: MandateRequest, mandateId: string, overrid
         mandateId,
         component: c.component,
         required: c.required,
-        ...(risk ? { arbiters: request.arbiters.map((a) => ({ ...a })), risk } : {}),
+        ...(risk ? { risk } : {}),
         technical,
       },
     }
@@ -291,20 +277,8 @@ export function renderMandate(request: MandateRequest, roots: readonly PlannedRo
       return `${lineLabel(i === 0 ? 'Quotes:' : '')}The total in another currency; nothing is spent.${optional}`
     }),
     ...(context.length > 0 ? [`${lineLabel('Context:')}the trip is ${context.join(' and ')}: every booking counts as riskier.`] : []),
-    ...disputeLines(request.arbiters),
     `${lineLabel('Valid until:')}${longTime(view.expiresAt)} (${request.validityDays} day${request.validityDays === 1 ? '' : 's'})`,
     `${lineLabel('Revocable:')}yes, by ${view.principal.name}, at any time`,
-  ]
-}
-
-/** The arbiters, in one sentence: who settles a dispute about a booking. */
-function disputeLines(arbiters: readonly MandateArbiter[]): string[] {
-  const [first, ...others] = arbiters
-  if (!first) return []
-  if (others.length === 0) return [`${lineLabel('Disputes:')}settled by ${first.name} (${first.did})`]
-  return [
-    `${lineLabel('Disputes:')}settled by the first of these that the agent accepts:`,
-    ...arbiters.map((arbiter, i) => `${lineLabel('')}${i + 1}. ${arbiter.name} (${arbiter.did})`),
   ]
 }
 
@@ -417,11 +391,6 @@ export async function signMandate(
   const errors = mandateRequestErrors(request)
   if (errors.length > 0) return { signed: false, reason: `the wallet cannot show this request: ${errors.join('; ')}` }
   const mandate = request as MandateRequest
-  // Alice reads the names of her own address book: an arbiter it does not know, or names otherwise, is refused.
-  const unknown = mandate.arbiters.filter((arbiter) => options.nameOf(arbiter.did) !== arbiter.name)
-  if (unknown.length > 0) {
-    return { signed: false, reason: `the wallet cannot show this request: unknown arbiter ${unknown.map((a) => `"${a.name}" (${a.did})`).join(', ')}` }
-  }
   const now = options.now ?? new Date()
   const expiresAt = new Date(now.getTime() + mandate.validityDays * DAY_MS)
   const mandateId = options.mandateId ?? `urn:uuid:${randomUUID()}`

@@ -1,8 +1,8 @@
 /**
  * Fetching a JSON document that someone else publishes, such as an issuer's
- * list of endorsements or an arbiter's list of credentials: with a timeout and
- * a size limit, and no redirects, so a slow, large or malicious list cannot
- * stall the reader. Internal: the package does not export this module.
+ * list of endorsements: with a timeout and a size limit, and no redirects, so
+ * a slow, large or malicious list cannot stall the reader. Internal: the
+ * package does not export this module.
  */
 import type { DIDDocument } from '@veramo/core-types'
 

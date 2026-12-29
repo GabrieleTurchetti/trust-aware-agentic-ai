@@ -1,6 +1,7 @@
 /**
  * RFC 9162 Merkle trees: the test vectors of RFC 6962, every proof of every
- * tree up to 64 leaves, and tampered proofs.
+ * tree up to 64 leaves, tampered proofs, and internal nodes presented as
+ * leaves.
  */
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
@@ -17,9 +18,7 @@ import {
 } from 'trust-aware-agentic-ai'
 
 /** The eight leaves of the RFC 6962 test data (certificate-transparency). */
-const LEAVES = ['', '00', '10', '2021', '3031', '40414243', '5051525354555657', '606162636465666768696a6b6c6d6e6f'].map((hex) =>
-  leafHash(Buffer.from(hex, 'hex')),
-)
+const LEAVES = ['', '00', '10', '2021', '3031', '40414243', '5051525354555657', '606162636465666768696a6b6c6d6e6f'].map((hex) => Buffer.from(hex, 'hex'))
 
 /** The roots of the first n of those leaves, for n from 0 to 8. */
 const ROOTS = [
@@ -43,18 +42,30 @@ const PROOFS: Array<[number, number, string[]]> = [
   [1, 5, ['6e340b9cffb37a989ca544e6bb780a2c78901d3fb33738768511a30617afa01d', '5f083f0a1a33ca076a95279832580db3e0ef4584bdff1f54c8a360f50de3031e', 'bc1a0643b12e4d2d7c77918f44e0f4f79a838b6cf9ec5b5c283e1f4d88599e6b']],
 ]
 
-const leavesOf = (n: number) => Array.from({ length: n }, (_, i) => leafHash(`leaf ${i}`))
+const leavesOf = (n: number) => Array.from({ length: n }, (_, i) => `leaf ${i}`)
+const hashesOf = (leaves: ReadonlyArray<string | Uint8Array>) => leaves.map((leaf) => leafHash(leaf))
 const flip = (hash: MerkleHash) => `${hash.slice(0, -1)}${hash.endsWith('0') ? '1' : '0'}`
+const bytesOf = (hash: MerkleHash) => Buffer.from(hash.slice(2), 'hex')
+
+/** Every internal node of a tree, with its two children and the sibling hashes from it up to the root. */
+function internalNodes(hashes: MerkleHash[], above: MerkleHash[] = []): Array<{ node: MerkleHash; left: MerkleHash; right: MerkleHash; path: MerkleHash[] }> {
+  if (hashes.length < 2) return []
+  let k = 1
+  while (k * 2 < hashes.length) k *= 2
+  const [l, r] = [hashes.slice(0, k), hashes.slice(k)]
+  const [left, right] = [merkleRoot(l), merkleRoot(r)]
+  return [{ node: nodeHash(left, right), left, right, path: above }, ...internalNodes(l, [right, ...above]), ...internalNodes(r, [left, ...above])]
+}
 
 describe('RFC 9162 Merkle trees', () => {
   it('computes the roots of the RFC 6962 test vectors', () => {
     assert.equal(EMPTY_TREE_HASH, ROOTS[0])
-    for (let n = 0; n <= 8; n++) assert.equal(merkleRoot(LEAVES.slice(0, n)), ROOTS[n], `size ${n}`)
+    for (let n = 0; n <= 8; n++) assert.equal(merkleRoot(hashesOf(LEAVES.slice(0, n))), ROOTS[n], `size ${n}`)
   })
 
   it('computes and verifies the inclusion proofs of the RFC 6962 test vectors', () => {
     for (const [index, size, path] of PROOFS) {
-      const proof = inclusionProof(LEAVES.slice(0, size), index)
+      const proof = inclusionProof(hashesOf(LEAVES.slice(0, size)), index)
       assert.deepEqual(proof, { index, size, path: path.map((hex) => `0x${hex}`) }, `leaf ${index} of ${size}`)
       assert.equal(verifyInclusion(LEAVES[index]!, proof, ROOTS[size]!), true)
     }
@@ -63,30 +74,37 @@ describe('RFC 9162 Merkle trees', () => {
   it('proves every leaf of every tree from 1 to 64 leaves, with at most ⌈log2 n⌉ hashes', () => {
     for (let n = 1; n <= 64; n++) {
       const leaves = leavesOf(n)
-      const root = merkleRoot(leaves)
+      const hashes = hashesOf(leaves)
+      const root = merkleRoot(hashes)
       for (let i = 0; i < n; i++) {
-        const proof = inclusionProof(leaves, i)
+        const proof = inclusionProof(hashes, i)
         assert.ok(proof.path.length <= Math.ceil(Math.log2(n)), `leaf ${i} of ${n}`)
+        assert.equal(verifyInclusion(leaves[i]!, proof, root), true, `leaf ${i} of ${n}`)
         assert.equal(rootFromInclusionProof(leaves[i]!, proof), root, `leaf ${i} of ${n}`)
       }
     }
   })
 
-  it('rejects tampered proofs', () => {
-    for (const n of [2, 3, 5, 8, 13, 64]) {
+  it('refuses a changed leaf, a changed sibling hash, a wrong index and another root', () => {
+    for (const n of [1, 2, 3, 5, 7, 8, 13, 64]) {
       const leaves = leavesOf(n)
-      const root = merkleRoot(leaves)
+      const hashes = hashesOf(leaves)
+      const root = merkleRoot(hashes)
       for (let i = 0; i < n; i++) {
-        const proof = inclusionProof(leaves, i)
+        const proof = inclusionProof(hashes, i)
         const label = `leaf ${i} of ${n}`
-        assert.equal(verifyInclusion(flip(leaves[i]!), proof, root), false, `${label}: another leaf`)
+        assert.equal(verifyInclusion(`${leaves[i]!} changed`, proof, root), false, `${label}: another leaf`)
         for (let j = 0; j < proof.path.length; j++) {
           const path = proof.path.map((h, k) => (k === j ? flip(h) : h))
           assert.equal(verifyInclusion(leaves[i]!, { ...proof, path }, root), false, `${label}: hash ${j} changed`)
         }
-        assert.equal(verifyInclusion(leaves[i]!, { ...proof, path: proof.path.slice(1) }, root), false, `${label}: a hash missing`)
+        // The path of a tree of one leaf is empty: there is no hash to leave out.
+        if (n > 1) assert.equal(verifyInclusion(leaves[i]!, { ...proof, path: proof.path.slice(1) }, root), false, `${label}: a hash missing`)
         assert.equal(verifyInclusion(leaves[i]!, { ...proof, path: [...proof.path, root] }, root), false, `${label}: a hash too many`)
-        assert.equal(verifyInclusion(leaves[i]!, { ...proof, index: (i + 1) % n }, root), false, `${label}: another index`)
+        // Every other index, and the first one past the end of the tree.
+        for (let index = 0; index <= n; index++) {
+          if (index !== i) assert.equal(verifyInclusion(leaves[i]!, { ...proof, index }, root), false, `${label}: index ${index}`)
+        }
         // The size is bound by the signatures over (root, size): a proof that also fits a larger tree still leads to this root only.
         const resized = rootFromInclusionProof(leaves[i]!, { ...proof, size: n + 1 })
         assert.ok(resized === undefined || resized === root, `${label}: another size`)
@@ -97,20 +115,41 @@ describe('RFC 9162 Merkle trees', () => {
 
   it('refuses proofs that cannot be right whatever the hashes', () => {
     const leaves = leavesOf(4)
-    const proof = inclusionProof(leaves, 1)
+    const hashes = hashesOf(leaves)
+    const proof = inclusionProof(hashes, 1)
     assert.equal(rootFromInclusionProof(leaves[1]!, { ...proof, index: 4 }), undefined)
     assert.equal(rootFromInclusionProof(leaves[1]!, { ...proof, index: -1 }), undefined)
     assert.equal(rootFromInclusionProof(leaves[1]!, { ...proof, size: 0 }), undefined)
     assert.equal(rootFromInclusionProof(leaves[1]!, { ...proof, path: ['0x12'] }), undefined)
-    assert.equal(rootFromInclusionProof('not a hash', proof), undefined)
-    assert.throws(() => inclusionProof(leaves, 4), /no leaf 4 in a tree of 4/)
+    assert.throws(() => inclusionProof(hashes, 4), /no leaf 4 in a tree of 4/)
   })
 
-  it('keeps leaves and internal nodes apart', () => {
-    const [a, b] = leavesOf(2) as [MerkleHash, MerkleHash]
+  it('refuses an internal node presented as a leaf, whatever position and size the proof claims', () => {
+    for (const n of [2, 3, 7, 8]) {
+      const hashes = hashesOf(leavesOf(n))
+      const root = merkleRoot(hashes)
+      const nodes = internalNodes(hashes)
+      assert.equal(nodes.length, n - 1, 'a binary tree of n leaves has n − 1 internal nodes, the root included')
+      for (const { node, left, right, path } of nodes) {
+        // The path is the real one: in some order, it does lead from the node to the root.
+        const reached = path.reduce<MerkleHash[]>((from, sibling) => from.flatMap((h) => [nodeHash(h, sibling), nodeHash(sibling, h)]), [node])
+        assert.ok(reached.includes(root))
+        // The hash of the node, and what it is the hash of, without and with the prefix of a node.
+        const children = Buffer.concat([bytesOf(left), bytesOf(right)])
+        for (const leaf of [node, bytesOf(node), children, Buffer.concat([Buffer.from([0x01]), children])]) {
+          for (let size = 1; size <= n; size++) {
+            for (let index = 0; index < size; index++) {
+              assert.equal(verifyInclusion(leaf, { index, size, path }, root), false, `a node of a tree of ${n}, as leaf ${index} of ${size}`)
+            }
+          }
+        }
+      }
+    }
+  })
+
+  it('recognizes its own hashes', () => {
+    const [a, b] = hashesOf(leavesOf(2)) as [MerkleHash, MerkleHash]
     const node = nodeHash(a, b)
-    // The two child hashes, presented as the data of a leaf, do not give the node.
-    assert.notEqual(leafHash(Buffer.concat([Buffer.from(a.slice(2), 'hex'), Buffer.from(b.slice(2), 'hex')])), node)
     assert.equal(merkleRoot([a, b]), node)
     assert.equal(isMerkleHash(node), true)
     assert.equal(isMerkleHash(node.toUpperCase()), false)

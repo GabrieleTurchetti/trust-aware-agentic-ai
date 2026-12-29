@@ -40,10 +40,6 @@
  * issuer, 4 for a quote, 3 for a low booking, 2 for medium, 1 for high
  * (0.85⁴ = 0.522, 0.85³ = 0.614, 0.85² = 0.7225, 0.85¹ = 0.85).
  *
- * One ruling by a fully trusted arbiter multiplies an agent's score by
- * 1 − W_AGENT = 0.5 (trust.ts), which is below the low bar: such an agent,
- * even one certified by an anchor, is kept out of every booking.
- *
  * The level belongs to the booking. The principal may raise it freely, or
  * lower it after an explicit warning; both are recorded with her mandate
  * ({@link LevelOverride}, {@link BookingRisk}). A lowering holds for the

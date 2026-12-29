@@ -6,21 +6,18 @@
  *   npm run trip:setup -- --rpc <url> --data <folder>
  *
  * Every setup deploys fresh contracts with Hardhat's development account #0,
- * so it always starts from an empty registry, status list, anchor contract
- * and ruling registry, and empties the data folder first:
+ * so it always starts from an empty registry, status list and anchor
+ * contract, and empties the data folder first:
  *
- * 1. the ERC-1056 registry, the StatusList, the TaskAnchor and the
- *    RulingRegistry contracts, the last three bound to the registry;
+ * 1. the ERC-1056 registry, the StatusList and the TaskAnchor contracts, the
+ *    last two bound to the registry;
  * 2. a did:ethr for every actor, each with its own database and key store,
  *    its key being its Hardhat development account (so the DIDs are the same
  *    at every run);
  * 3. every agent publishes the URL of its Agent Card as an `AgentCard`
  *    service of its DID document: one registry transaction each;
  * 4. the issuers issue the agents' skill credentials, each with an entry in
- *    the issuer's on-chain status list; every agent keeps its credential. The
- *    Consumer Protection Authority issues the Consumer Arbitration Board's
- *    arbitration credential, which the Board lists on the issuers' web at
- *    the URL of a `CredentialList` service of its DID document;
+ *    the issuer's on-chain status list; every agent keeps its credential;
  * 5. the issuers issue the endorsements of the Web of Trust, each with a
  *    status entry; every endorsed issuer publishes the list of the
  *    endorsements it received on the issuers' web, at the URL of an
@@ -37,9 +34,7 @@ import {
   AGENT_CARD_SERVICE_TYPE,
   agentCardUrl,
   chainIdAt,
-  CREDENTIAL_LIST_SERVICE_TYPE,
   credentialJwt,
-  credentialListDocument,
   deployTrustContracts,
   ENDORSEMENT_LIST_SERVICE_TYPE,
   endorsementListDocument,
@@ -51,7 +46,6 @@ import {
   issueSkillCredential,
   jwtHash,
   NETWORK_NAME,
-  OVERCHARGE_RULE,
   StatusListIssuer,
   type VerifiableCredential,
   verifyServiceEndpoint,
@@ -65,7 +59,6 @@ import {
   AGENTS,
   type AgentId,
   agentBaseUrl,
-  ARBITER_CREDENTIAL,
   DEMO_AGENT_PORTS,
   DEMO_ISSUERS_WEB_PORT,
   ENDORSEMENTS,
@@ -75,14 +68,14 @@ import {
 } from '../world/cast.js'
 import { isMain, runMain } from '../world/cli.js'
 import { DEFAULT_DATA_DIR, DEMO_RPC_URL, type Deployment, writeDeployment } from '../world/deployment.js'
-import { arbiterCardUrl, arbiterCredentialsUrl, endorsementListUrl, publishArbiterCard, publishArbiterCredentials, publishEndorsementList } from './web.js'
+import { endorsementListUrl, publishEndorsementList } from './web.js'
 
 export interface SetupOptions {
   /** JSON-RPC URL of a running chain. */
   rpcUrl: string
   /** Folder of the deployment and of the actors' databases; emptied first. */
   dataDir: string
-  /** Ports of the agents' A2A servers (default: the demo's, 9401 to 9408). */
+  /** Ports of the agents' A2A servers (default: the demo's, 9401 to 9407). */
   agentPorts?: Record<AgentId, number>
   /** Port of the issuers' web (default: the demo's, 9409). */
   issuersWebPort?: number
@@ -127,7 +120,6 @@ export async function setupWorld(options: SetupOptions): Promise<World> {
       ['ERC-1056 registry', 'registry'],
       ['StatusList', 'statusList'],
       ['TaskAnchor', 'taskAnchor'],
-      ['RulingRegistry', 'rulingRegistry'],
     ]
     for (const [label, name] of rows) {
       const { address, gasUsed } = contracts.deployments[name]
@@ -201,37 +193,6 @@ export async function setupWorld(options: SetupOptions): Promise<World> {
       step(`  ${ISSUERS[issuer].name.padEnd(29)} → ${AGENTS[id].name.padEnd(26)} ${AGENTS[id].skill} (status index ${statusIndex})`)
     }
 
-    // The arbiter's credential, at the CredentialList service of its DID document.
-    const { holder, issuer: arbiterIssuer, skill: arbitration } = ARBITER_CREDENTIAL
-    const arbiterList = statusList(arbiterIssuer)
-    const arbiterStatusIndex = arbiterList.allocateIndex()
-    const arbiterCredential = await issueSkillCredential(get(arbiterIssuer).actor, {
-      issuer: dids[arbiterIssuer],
-      subject: dids[holder],
-      skill: arbitration,
-      credentialStatus: arbiterList.entry(arbiterStatusIndex),
-    })
-    await get(holder).actor.agent.dataStoreSaveVerifiableCredential({ verifiableCredential: arbiterCredential })
-    publishArbiterCredentials(dataDir, credentialListDocument(dids[holder], [arbiterCredential]))
-    const credentialListTx = await addServiceEndpoint(get(holder).actor, dids[holder], {
-      id: `${dids[holder]}#credentials`,
-      type: CREDENTIAL_LIST_SERVICE_TYPE,
-      serviceEndpoint: arbiterCredentialsUrl(issuersWebPort),
-    })
-    const arbiterCredentialInfo: Deployment['arbiterCredential'] = {
-      issuer: arbiterIssuer,
-      skill: arbitration,
-      statusIndex: arbiterStatusIndex,
-      hash: jwtHash(credentialJwt(arbiterCredential)),
-      serviceGas: String((await deployer.provider!.getTransactionReceipt(credentialListTx))?.gasUsed ?? 0n),
-    }
-    step(
-      `  ${ISSUERS[arbiterIssuer].name.padEnd(29)} → ${ACTORS[holder].name.padEnd(26)} ${arbitration} (status index ${arbiterStatusIndex}), ` +
-        `listed at its CredentialList service ${arbiterCredentialsUrl(issuersWebPort)}`,
-    )
-    publishArbiterCard(dataDir, { name: ACTORS[holder].name, did: dids[holder], rules: [OVERCHARGE_RULE], credentials: arbiterCredentialsUrl(issuersWebPort) })
-    step(`  ${ACTORS[holder].name} publishes its card, with the rule it applies (${OVERCHARGE_RULE}), at ${arbiterCardUrl(issuersWebPort)}`)
-
     // 5. Endorsements, published by the endorsed issuers on the issuers' web.
     step(`Endorsements, each listed by the endorsed issuer on the issuers' web (http://localhost:${issuersWebPort}/issuers/<issuer>/endorsements.json):`)
     const endorsements: Deployment['endorsements'] = []
@@ -284,13 +245,11 @@ export async function setupWorld(options: SetupOptions): Promise<World> {
         registry: contracts.registry,
         statusList: contracts.statusList,
         taskAnchor: contracts.taskAnchor,
-        rulingRegistry: contracts.rulingRegistry,
       },
       deploymentGas: {
         registry: contracts.deployments.registry.gasUsed.toString(),
         statusList: contracts.deployments.statusList.gasUsed.toString(),
         taskAnchor: contracts.deployments.taskAnchor.gasUsed.toString(),
-        rulingRegistry: contracts.deployments.rulingRegistry.gasUsed.toString(),
       },
       dataDir,
       dids,
@@ -298,7 +257,6 @@ export async function setupWorld(options: SetupOptions): Promise<World> {
       serviceGas,
       issuersWebPort,
       credentials,
-      arbiterCredential: arbiterCredentialInfo,
       endorsements,
       endorsementServiceGas,
       revocations,

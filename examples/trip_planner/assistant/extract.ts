@@ -20,13 +20,13 @@
  * each booking from the facts (risk.ts in the library), Alice confirms the
  * facts as sentences, and only she can lower a level. The mandate request is
  * built by code ({@link mandateRequestFrom}): the traveller is Alice, from
- * her profile; the actions come from a fixed table; the validity and the
- * arbiters of disputes from the assistant's rules.
+ * her profile; the actions come from a fixed table; the validity from the
+ * assistant's rules.
  */
 import { BaseLlm, type BaseLlmConnection, InMemoryRunner, isFinalResponse, LlmAgent, type LlmRequest, type LlmResponse } from '@google/adk'
 import { type Schema, Type } from '@google/genai'
 import { performance } from 'node:perf_hooks'
-import { CONTEXT_FACTORS, type ContextFactor, constraintValueError, type DateRange, type MandateArbiter, type Money } from 'trust-aware-agentic-ai'
+import { CONTEXT_FACTORS, type ContextFactor, constraintValueError, type DateRange, type Money } from 'trust-aware-agentic-ai'
 import type { MandateRequest } from '../wallet/mandate.js'
 import { type Component, COMPONENTS, isService, type Service } from '../world/actions.js'
 import { ALICE_PROFILE, REQUEST_DATE } from '../world/cast.js'
@@ -534,8 +534,6 @@ export async function extractMandate(model: BaseLlm, message: string, options: P
 export interface MandateDefaults {
   /** DID of the delegate: the AI Assistant. */
   delegate: string
-  /** The arbiters of disputes, from the assistant's configuration (policy.ts), in order of preference. */
-  arbiters: MandateArbiter[]
   /** The traveller, from Alice's profile. */
   traveller?: string
   /** Default 7 days. */
@@ -557,7 +555,6 @@ export function mandateRequestFrom(proposal: MandateProposal, defaults: MandateD
       ...(isService(c.component) ? { cap: { ...c.cap! }, nonRefundableAllowed: c.nonRefundableAllowed === true } : {}),
     })),
     validityDays: defaults.validityDays ?? 7,
-    arbiters: defaults.arbiters.map((a) => ({ ...a })),
   }
 }
 

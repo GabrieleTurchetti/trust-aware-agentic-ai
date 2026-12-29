@@ -3,15 +3,16 @@
  * agents and the wallet in this process), then the baseline without it (the
  * agents as processes of their own, through the launcher); then Alice's
  * request before the update, whose caps the assistant asks her for, with a
- * level she lowers; an agent that accepts none of the arbiters of the
- * mandate, for an optional part; a plan Alice declines; and a booking the
- * trip needs that fails, after another was made.
+ * level she lowers; an optional part with no offer within its cap; a plan
+ * Alice declines; and a booking the trip needs that fails, after another
+ * was made.
  */
 import assert from 'node:assert/strict'
 import path from 'node:path'
 import { after, before, describe, it } from 'node:test'
 import { LogLevel, setLogLevel } from '@google/adk'
 import {
+  agentCardUrl,
   jwtHash,
   leafHash,
   type LocalChain,
@@ -22,21 +23,20 @@ import {
   SpendingLedger,
   startLocalChain,
   TaskLog,
+  verifyAgentCard,
   verifyNestedInclusion,
   verifyRecord,
 } from 'trust-aware-agentic-ai'
 import { BookingStore } from '../agents/bookings.js'
-import { stopAgents } from '../agents/launcher.js'
-import { agentFiles, type RunningAgent, startAgentServer } from '../agents/server.js'
+import { agentFiles } from '../agents/server.js'
 import { type World, setupWorld } from '../issuers/setup.js'
-import { arbiterCardUrl, serveIssuersWeb } from '../issuers/web.js'
-import { lastHotelTask } from '../scenarios/dispute.js'
+import { lastHotelTask } from '../scenarios/audit.js'
 import { collectingNarrator } from '../scenarios/narrative.js'
 import { runTrip, type TripOutcome } from '../scenarios/trip.js'
 import { openWorldActor } from '../world/actors.js'
 import { UnansweredQuestionError } from '../assistant/extract.js'
 import { storedMandates } from '../wallet/mandate.js'
-import { AGENT_IDS, ALICE_REQUEST, EXPECTED_DECISIONS } from '../world/cast.js'
+import { agentBaseUrl, AGENTS, ALICE_REQUEST, EXPECTED_DECISIONS } from '../world/cast.js'
 import { TEST_AGENT_PORTS, TEST_CHAIN_PORTS, TEST_ISSUERS_WEB_PORTS, tempDir } from './helpers.js'
 
 const eur = (amount: number) => ({ amount, currency: 'EUR' })
@@ -74,7 +74,7 @@ describe("Alice's trip", { timeout: 300_000 }, () => {
   })
 
   describe('with the trust layer', () => {
-    it('accepts the five agents, Hotel Agent D among them, and keeps the three rivals from booking, each for the expected reason', () => {
+    it('accepts the four agents, and keeps the three rivals from booking, each for the expected reason', () => {
       assert.deepEqual(trip.decisions, EXPECTED_DECISIONS)
     })
 
@@ -102,7 +102,6 @@ describe("Alice's trip", { timeout: 300_000 }, () => {
           ['flight', eur(320), true],
           ['hotel', eur(390), true],
           ['hotel-c', eur(340), false],
-          ['hotel-d', eur(420), true],
           ['tours', eur(60), true],
         ],
       )
@@ -113,13 +112,12 @@ describe("Alice's trip", { timeout: 300_000 }, () => {
       const { dids } = world.deployment
       assert.deepEqual(
         decisions
-          .filter((d) => [dids.hotel, dids['hotel-b'], dids['hotel-c'], dids['hotel-d']].includes(d.agent))
+          .filter((d) => [dids.hotel, dids['hotel-b'], dids['hotel-c']].includes(d.agent))
           .map((d) => [d.agent, d.outcome, d.threshold, d.quoteBar]),
         [
           [dids.hotel, 'accepted', 0.8, 0.5],
           [dids['hotel-b'], 'rejected', 0.8, 0.5],
           [dids['hotel-c'], 'quote only', 0.8, 0.5],
-          [dids['hotel-d'], 'accepted', 0.8, 0.5],
         ],
       )
       assert.ok(narrative.includes('    not bookable: its score, 0.63, is below 0.8, the bar of the hotel: it may quote, not be booked'))
@@ -258,10 +256,10 @@ describe("Alice's trip", { timeout: 300_000 }, () => {
       }
     })
 
-    it('anchors the task root, co-signed by the six agents it talked to, Hotel Agents C and D included', async () => {
+    it('anchors the task root, co-signed by the five agents it talked to, Hotel Agent C included', async () => {
       const finish = trip.finish!
       const { dids } = world.deployment
-      assert.deepEqual(finish.cosigned, [dids.flight, dids.hotel, dids['hotel-c'], dids['hotel-d'], dids.tours, dids.currency])
+      assert.deepEqual(finish.cosigned, [dids.flight, dids.hotel, dids['hotel-c'], dids.tours, dids.currency])
       assert.deepEqual([finish.refused, finish.missing], [[], []])
       const assistant = await openWorldActor(world.deployment, 'assistant')
       try {
@@ -271,7 +269,7 @@ describe("Alice's trip", { timeout: 300_000 }, () => {
         assert.equal(anchor?.blockNumber, finish.anchor?.blockNumber)
         const record = await verifyRecord(assistant.actor, finish.record!, { kind: 'anchor-record', signer: dids.assistant })
         assert.ok(record.ok)
-        assert.equal((record.claims.cosignatures as string[]).length, 6)
+        assert.equal((record.claims.cosignatures as string[]).length, 5)
       } finally {
         await assistant.actor.close()
       }
@@ -290,51 +288,29 @@ describe("Alice's trip", { timeout: 300_000 }, () => {
       const [part] = confirmation.payload as Array<{ kind: string; text: string }>
       assert.deepEqual(JSON.parse(part!.text).price, eur(390))
       const proof = proveNested(assistantLog, trip.taskId, dids.assistant, dids.hotel, confirmation.hash)
-      assert.equal(verifyNestedInclusion(confirmation.hash, proof, trip.finish!.root!), true)
+      assert.equal(verifyNestedInclusion(confirmation.record, proof, trip.finish!.root!), true)
       assert.equal(leafHash(confirmation.record), confirmation.hash)
     })
 
-    it('names the arbiter of disputes in the root of each booking, in each decision, in the first request to each agent, in each D1 and in each confirmation', () => {
-      const { dataDir, dids, issuersWebPort } = world.deployment
-      for (const root of trip.mandate!.roots) {
-        const d0 = parseDelegation(root.jwt)
-        assert.ok(d0.ok)
-        const { arbiters } = d0.delegation.terms as { arbiters?: unknown }
-        if (root.component === 'currency') assert.equal(arbiters, undefined, 'a quote has no arbiter')
-        else assert.deepEqual(arbiters, [{ did: dids.arbiter, name: 'Consumer Arbitration Board', cardUrl: arbiterCardUrl(issuersWebPort) }], root.component)
+    it("logs each D1 with its agent's signed card, whose rules it narrows its root under", async () => {
+      const { dataDir, dids, agentPorts } = world.deployment
+      const entries = new TaskLog({ dir: path.join(dataDir, 'logs', 'assistant') }).entries(trip.taskId).filter((e) => e.claims.step === 'delegation')
+      const logged = entries.map((e) => e.payload as { delegation: string; card: unknown })
+      assert.deepEqual(logged.map((p) => jwtHash(p.delegation)), trip.delegations.map((d) => d.hash))
+      const assistant = await openWorldActor(world.deployment, 'assistant')
+      try {
+        for (const [i, d] of trip.delegations.entries()) {
+          const agent = d.agent as 'flight' | 'hotel' | 'tours'
+          const card = await verifyAgentCard(assistant.actor, logged[i]!.card, {
+            did: dids[agent],
+            cardUrl: agentCardUrl(agentBaseUrl(agentPorts[agent])),
+            skill: AGENTS[agent].skill,
+          })
+          assert.equal(card.ok, true, `${agent}: ${card.reason}`)
+        }
+      } finally {
+        await assistant.actor.close()
       }
-
-      const log = new TaskLog({ dir: path.join(dataDir, 'logs', 'assistant') })
-      const entries = log.entries(trip.taskId)
-      const decisions = entries.filter((e) => e.claims.step === 'trust-decision').map((e) => e.payload as { agent: string; arbiter: string | null; outcome: string })
-      for (const agent of ['flight', 'hotel', 'tours'] as const) {
-        assert.equal(decisions.find((d) => d.agent === dids[agent])?.arbiter, dids.arbiter, agent)
-      }
-      assert.equal(decisions.find((d) => d.agent === dids.currency)?.arbiter, null, 'the currency agent books nothing: no arbiter')
-      assert.ok(decisions.filter((d) => d.outcome === 'rejected').every((d) => d.arbiter === null))
-
-      for (const agent of ['flight', 'hotel', 'tours'] as const) {
-        const first = entries.filter((e) => e.claims.kind === 'request' && e.claims.aud === dids[agent]).sort((a, b) => a.claims.seq! - b.claims.seq!)[0]!
-        assert.equal(first.claims.step, 'quote')
-        const [part] = first.payload as Array<{ kind: string; data: { arbiter?: string } }>
-        assert.equal(part?.data.arbiter, dids.arbiter, `the first request to ${agent}`)
-
-        const d1 = trip.delegations.find((d) => d.agent === agent)!
-        const jwt = entries.map((e) => (e.payload as { delegation?: string } | undefined)?.delegation).find((j) => j !== undefined && jwtHash(j) === d1.hash)!
-        const parsed = parseDelegation(jwt)
-        assert.ok(parsed.ok)
-        assert.deepEqual(parsed.delegation.terms, { arbiter: dids.arbiter })
-
-        const confirmation = new TaskLog({ dir: agentFiles(dataDir, agent).taskLog })
-          .entries(trip.taskId)
-          .find((e) => e.claims.kind === 'response' && e.claims.step === 'booking')!
-        const [answer] = confirmation.payload as Array<{ text: string }>
-        assert.equal(JSON.parse(answer!.text).arbiter, dids.arbiter, `${agent} names the arbiter in its confirmation`)
-      }
-      // The wallet's line, as the narrator prints it: with the names of the actors in place of their DIDs.
-      assert.ok(narrative.some((line) => line.startsWith('  Disputes:    settled by Consumer Arbitration Board (')))
-      // The flight, the hotel, Hotel Agent C (which quotes), Hotel Agent D and the tours.
-      assert.equal(narrative.filter((line) => line === "    disputes: Consumer Arbitration Board, the first arbiter of Alice's mandate that its card accepts").length, 5)
     })
 
     it('tells the story: decisions with scores and paths, delegations, bookings, the root and the anchor', () => {
@@ -351,7 +327,7 @@ describe("Alice's trip", { timeout: 300_000 }, () => {
       has(/Hotel Reservation Agent verified the chain Alice → AI Assistant → Hotel Reservation Agent/)
       has(/^Task root 0x[0-9a-f]{64}$/)
       has(/^Anchored on-chain: TaskAnchor\.anchor\(task, root\), transaction 0x[0-9a-f]{64}/)
-      assert.equal(narrative.filter((line) => line.endsWith('co-signed the root ✓')).length, 6)
+      assert.equal(narrative.filter((line) => line.endsWith('co-signed the root ✓')).length, 5)
       for (const root of trip.mandate!.roots) assert.equal(root.hash, jwtHash(root.jwt))
     })
   })
@@ -473,42 +449,28 @@ describe("Alice's trip", { timeout: 300_000 }, () => {
     })
   })
 
-  describe('an agent that accepts none of the arbiters of the mandate, for an optional part', () => {
+  describe('an optional part with no offer within its cap', () => {
     let narrow: TripOutcome
     let lines: string[]
 
     before(async () => {
-      // The tour agent accepts only an "arbiter" Alice's mandate does not list.
-      const { deployment } = world
-      const web = await serveIssuersWeb({ dataDir: deployment.dataDir, port: deployment.issuersWebPort })
-      const agents: RunningAgent[] = []
-      try {
-        for (const id of AGENT_IDS) {
-          agents.push(await startAgentServer(deployment, id, { trust: true, ...(id === 'tours' ? { acceptedArbiters: [deployment.dids['tourism-board']] } : {}) }))
-        }
-        const narrator = collectingNarrator(deployment)
-        lines = narrator.lines
-        // The tour, if possible: optional.
-        const request = ALICE_REQUEST.replace('walking tour up to €80', 'walking tour up to €80 if possible')
-        narrow = await runTrip({ deployment, trust: true, narrator, request, wallet: 'in-process', yes: true, agents: 'running' })
-      } finally {
-        await stopAgents(agents)
-        await web.close()
-      }
+      const narrator = collectingNarrator(world.deployment)
+      lines = narrator.lines
+      // The tour, if possible, for less than the only tour on offer costs.
+      const request = ALICE_REQUEST.replace('walking tour up to €80', 'walking tour up to €50 if possible')
+      assert.notEqual(request, ALICE_REQUEST)
+      narrow = await runTrip({ deployment: world.deployment, trust: true, narrator, request, wallet: 'in-process', yes: true, agents: 'in-process' })
     })
 
-    it('still asks it for a quote, logs why it cannot be booked, and books the rest without the tour', () => {
-      const { dataDir, dids } = world.deployment
+    it('asks the agent for a quote, says why its offer cannot be booked, and books the rest without the tour', () => {
       assert.deepEqual(narrow.decisions.tours, EXPECTED_DECISIONS.tours, 'trusted as before')
-      const decision = new TaskLog({ dir: path.join(dataDir, 'logs', 'assistant') })
-        .entries(narrow.taskId)
-        .map((e) => e.payload as { agent?: string; arbiter?: string | null; arbiterReason?: string } | undefined)
-        .find((p) => p?.agent === dids.tours)!
-      assert.equal(decision.arbiter, null)
-      assert.equal(decision.arbiterReason, "it accepts only Tourism Board, none of the arbiters of Alice's mandate: it may quote, not be booked")
+      assert.deepEqual(
+        narrow.offers.filter((o) => o.service === 'tour').map((o) => [o.agent, o.price, o.bookable]),
+        [['tours', eur(60), false]],
+      )
       assert.ok(lines.some((line) => /^ {2}Local Tours Agent offers LTA-WESTMINSTER-1313: .*€60/.test(line)), 'it quoted')
-      assert.ok(lines.some((line) => line.startsWith('    no arbiter in common: it accepts only Tourism Board')))
-      assert.ok(lines.includes('               3. A refundable tour, for at most €80. Optional: the trip goes ahead without it. Risk: low.'))
+      assert.ok(lines.includes('    not bookable: its price, €60, is above the cap of €50'))
+      assert.ok(lines.includes('               3. A refundable tour, for at most €50. Optional: the trip goes ahead without it. Risk: low.'))
       assert.deepEqual(narrow.plan?.bookings.map((b) => b.service), ['flight', 'hotel'])
       assert.deepEqual(narrow.plan?.dropped, [{ service: 'tour', reason: 'no bookable offer; optional' }])
       assert.ok(lines.includes('  tour: left out (no bookable offer; optional)'))
@@ -595,7 +557,7 @@ describe("Alice's trip", { timeout: 300_000 }, () => {
       const d1 = failed.delegations.find((d) => d.agent === 'hotel')!
       const ledger = new SpendingLedger({ stateFile: agentFiles(dataDir, 'hotel').ledger })
       assert.deepEqual(ledger.status({ delegation: d1.hash, limit: d1.budget }), { delegation: d1.hash, limit: eur(390), spent: eur(0), reserved: eur(0) })
-      // The task is anchored, and the hotel's refusal is a signed response; but it confirms nothing, so a dispute never picks this trip.
+      // The task is anchored, and the hotel's refusal is a signed response; but it confirms nothing, so the audit never picks this trip.
       assert.ok(failed.finish?.root)
       assert.notEqual(lastHotelTask(world.deployment), failed.taskId)
     })

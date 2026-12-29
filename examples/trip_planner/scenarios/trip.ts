@@ -39,7 +39,7 @@ import {
 import { type MandateInfo, unsignedMandate, verifySignedMandate } from '../assistant/mandate.js'
 import { geminiFromEnv, type LlmChoice } from '../assistant/models.js'
 import { type FinishOutcome, type Narrator, type PlanStatus, TripPlanner } from '../assistant/planner.js'
-import { assistantRulings, assistantWebOfTrust, mandateArbiters } from '../assistant/policy.js'
+import { assistantWebOfTrust } from '../assistant/policy.js'
 import { launchAgents, stopAgents } from '../agents/launcher.js'
 import type { RunningAgent } from '../agents/server.js'
 import { serveIssuersWeb } from '../issuers/web.js'
@@ -231,9 +231,7 @@ export async function runTrip(options: TripOptions): Promise<TripOutcome> {
       'The code checks every fact ✓; the traveller (Alice) comes from her profile, the validity from the assistant\'s rules; ' +
         'what the model left out takes the strict default (refundable, needed)',
     )
-    const arbiters = mandateArbiters(deployment)
-    step(`The arbiters of disputes come from the assistant's configuration: ${arbiters.map((a) => a.name).join(', ')}`)
-    const mandateRequest = mandateRequestFrom(proposal, { delegate: assistant.identifier.did, arbiters })
+    const mandateRequest = mandateRequestFrom(proposal, { delegate: assistant.identifier.did })
 
     // 2. The mandate.
     const statusChecker = createStatusChecker({ provider: assistant.actor.provider, chainId: deployment.network.chainId })
@@ -302,7 +300,7 @@ export async function runTrip(options: TripOptions): Promise<TripOutcome> {
     const taskLog = new TaskLog({ dir: path.join(deployment.dataDir, 'logs', 'assistant') })
     const client = new SsiClient({ actor: assistant.actor, identifier: assistant.identifier, trust, statusChecker, taskLog })
     if (trust) {
-      // One leaf per root: a dispute about one booking can reveal its root alone.
+      // One leaf per root: the evidence of one booking reveals its root alone.
       const entries = []
       for (const root of signed!.roots) {
         entries.push(await recordEntry(assistant.actor, assistant.identifier, taskLog, { taskId, step: 'mandate', payload: { mandate: root.jwt, component: root.component } }))
@@ -336,7 +334,7 @@ export async function runTrip(options: TripOptions): Promise<TripOutcome> {
       mandate,
       taskId,
       narrator,
-      ...(web ? { web, rulings: assistantRulings(assistant.actor, deployment, web), approve } : {}),
+      ...(web ? { web, approve } : {}),
       ...(options.cosignDeadlineMs !== undefined ? { cosignDeadlineMs: options.cosignDeadlineMs } : {}),
     })
     const agent = createAssistant(planner, model.planner)

@@ -13,11 +13,8 @@
  *   (0.5) is asked for an offer, and it may be booked only if it scores at
  *   least the bar of the level of risk of its part of Alice's mandate (0.6,
  *   0.7, 0.8 for a low, medium, high booking): the levels come from the
- *   facts Alice confirmed, computed by the rule, never by the model; the
- *   arbiter of disputes with each agent is the first arbiter of Alice's
- *   mandate that its card accepts, and an agent with none in common may
- *   quote but not be booked; every decision is a signed leaf of the task
- *   log, and the first request to an agent names its arbiter;
+ *   facts Alice confirmed, computed by the rule, never by the model; every
+ *   decision is a signed leaf of the task log;
  * - prices come from the agents' signed offers, never from the model;
  * - a plan names one bookable offer for each part that has one: an agent
  *   that may be booked, and its offer, in the city, within the cap,
@@ -51,7 +48,6 @@ import {
 import {
   anchorTask,
   BARS,
-  chooseArbiter,
   collectCosignatures,
   type ConstraintSet,
   constraintValueError,
@@ -62,17 +58,14 @@ import {
   type DiscoveryIndex,
   formatMoney,
   leafHash,
-  type MandateArbiter,
   type Money,
   REASON,
   recordEntry,
   type RiskLevel,
-  type RulingSource,
   ssiExtensionOf,
   taskTree,
   type TrustPath,
   trustEvaluator,
-  W_AGENT,
   type WebOfTrust,
 } from 'trust-aware-agentic-ai'
 import type { CancellationAnswer, ConfirmationAnswer, ConversionAnswer, OfferAnswer } from '../agents/agent.js'
@@ -102,8 +95,6 @@ export interface PlannerOptions {
   narrator: Narrator
   /** The assistant's Web of Trust; required with the trust layer. */
   web?: WebOfTrust
-  /** The rulings against the agents, read from the RulingRegistry at every decision. */
-  rulings?: RulingSource
   /** Asks Alice, through her wallet, to approve a plan; without it, a plan that needs her approval is not carried out. */
   approve?: (request: PlanRequest) => Promise<ApprovalOutcome>
   /** Time the agents have to co-sign the task root (default 5 s). */
@@ -134,9 +125,6 @@ export interface Decision {
   threshold?: number
   issuer?: string
   paths?: TrustPath[]
-  /** The arbiter of disputes with an agent that may quote; or why it has none, and may not be booked. */
-  arbiter?: MandateArbiter
-  arbiterReason?: string
   /** Leaf hash of the decision in the task log. */
   leaf?: string
   /** Time to verify the Agent Card, and the presentation (challenge round trip included). */
@@ -271,18 +259,6 @@ export class TripPlanner {
     return this.decisions.find((d) => d.did === did && d.skill === skill)
   }
 
-  /** The arbiter of disputes with an agent whose card delegates actions to it, or why there is none. */
-  private arbiterFor(agent: VerifiedAgent, skill: Skill): Pick<Decision, 'arbiter' | 'arbiterReason'> {
-    const params = ssiExtensionOf(agent.card ?? {})?.params
-    if ((params?.callerRequirements?.delegatedActions ?? []).length === 0) return {}
-    const accepted = params?.acceptedArbiters ?? []
-    // The arbiters of the root of the agent's part, in Alice's order.
-    const arbiter = chooseArbiter(this.partOf(componentOf(skill))?.arbiters ?? [], accepted)
-    if (arbiter) return { arbiter }
-    const theirs = accepted.length === 0 ? 'no arbiter' : `only ${accepted.map((did) => this.name(did)).join(', ')}`
-    return { arbiterReason: `it accepts ${theirs}, none of the arbiters of Alice's mandate: it may quote, not be booked` }
-  }
-
   private get step() {
     return this.options.narrator.step
   }
@@ -361,10 +337,7 @@ export class TripPlanner {
       const key = `${skill} ${did}`
       let agent = this.agents.get(key)
       if (!agent) {
-        const evaluator =
-          this.options.trust && this.options.web
-            ? trustEvaluator(this.options.web, { threshold: BARS.quote, ...(this.options.rulings ? { rulings: this.options.rulings } : {}) })
-            : undefined
+        const evaluator = this.options.trust && this.options.web ? trustEvaluator(this.options.web, { threshold: BARS.quote }) : undefined
         const policy: AgentPolicy = { skill, ...(evaluator ? { evaluator } : {}) }
         agent = await this.options.client.verifyAgent({ did, name: this.name(did) }, policy)
         if (this.options.trust) this.messages += 1
@@ -406,7 +379,6 @@ export class TripPlanner {
       this.decisions.push(decision)
       return
     }
-    if (agent.accepted) Object.assign(decision, this.arbiterFor(agent, skill))
     const entry = await recordEntry(this.options.assistant.actor, this.options.assistant.identifier, this.options.client.taskLog, {
       taskId: this.options.taskId,
       step: 'trust-decision',
@@ -415,16 +387,12 @@ export class TripPlanner {
         skill,
         credential: details.credential ?? null,
         issuer: decision.issuer ?? null,
-        issuerScore: typeof details.issuerScore === 'number' ? details.issuerScore : null,
-        rulings: Array.isArray(details.rulings) ? details.rulings : [],
         score: decision.score ?? null,
         paths: decision.paths ?? [],
         threshold: bar,
         quoteBar: BARS.quote,
         outcome: accepted ? 'accepted' : agent.accepted ? 'quote only' : 'rejected',
         reason: decision.reason,
-        arbiter: decision.arbiter?.did ?? null,
-        ...(decision.arbiterReason ? { arbiterReason: decision.arbiterReason } : {}),
       },
     })
     decision.leaf = entry.hash
@@ -436,12 +404,7 @@ export class TripPlanner {
       this.step(`  ${agent.name}: card ✓, presentation: ${agent.reason}${issuer ? ` (${issuer})` : ''} → ${accepted ? 'accepted' : 'REJECTED'}`)
     } else {
       const paths = (decision.paths ?? []).map((p) => describeTrustPath(p, (did) => this.name(did)))
-      const counted = (Array.isArray(details.rulings) ? details.rulings : []) as Array<{ t: number; factor: number }>
-      const rulings = counted.some((r) => r.factor < 1)
-        ? `; issuer score ${String(details.issuerScore)} × ${counted.map((r) => `(1 − ${W_AGENT} × ${r.t})`).join(' × ')}, ` +
-          `${counted.length} ruling${counted.length === 1 ? '' : 's'} at fault`
-        : ''
-      const how = `${details.anchor ? 'anchor' : paths.length > 0 ? paths.join('; ') : 'no path from an anchor'}${rulings}`
+      const how = details.anchor ? 'anchor' : paths.length > 0 ? paths.join('; ') : 'no path from an anchor'
       const verdict = accepted
         ? `≥ ${bar} → accepted`
         : agent.accepted
@@ -449,8 +412,6 @@ export class TripPlanner {
           : `< ${BARS.quote} → REJECTED (${agent.reason})`
       this.step(`  ${agent.name}: card ✓, presentation ✓, ${issuer}; score ${score} [${how}] ${verdict}`)
     }
-    if (decision.arbiter) this.step(`    disputes: ${decision.arbiter.name}, the first arbiter of Alice's mandate that its card accepts`)
-    if (decision.arbiterReason) this.step(`    no arbiter in common: ${decision.arbiterReason}`)
     this.step(`    decision logged as leaf ${entry.hash.slice(0, 18)}…`)
   }
 
@@ -502,10 +463,8 @@ export class TripPlanner {
     const offers: OfferEntry[] = []
     for (const agent of await this.candidates(skill)) {
       const decision = this.decisionOf(agent.did, skill)
-      // The first request to the agent names the arbiter of the engagement, if they have one.
-      const arbiter = decision?.arbiter
       const { city, dates } = part.constraints
-      const asked = await this.ask(agent, { data: { request: 'quote', service, city, dates, ...(arbiter ? { arbiter: arbiter.did } : {}) }, step: 'quote' })
+      const asked = await this.ask(agent, { data: { request: 'quote', service, city, dates }, step: 'quote' })
       const offer = asked.answer
       if (asked.error || !isOffer(offer)) {
         this.step(`  ${agent.name}: no offer (${asked.error ?? (typeof offer?.reason === 'string' ? offer.reason : 'unreadable answer')})`)
@@ -557,7 +516,6 @@ export class TripPlanner {
     if (this.options.trust) {
       const decision = this.decisionOf(entry.did, SERVICE_SKILL[entry.service])
       if (!decision?.accepted) return `its score, ${decision?.score ?? 'none'}, is below ${part.bar}, the bar of the ${entry.service}: it may quote, not be booked`
-      if (!decision.arbiter) return decision.arbiterReason ?? "no arbiter in common with Alice's mandate"
     }
     if (offer.city !== part.constraints.city) return `it is for ${offer.city}, and the trip is to ${String(part.constraints.city)}`
     if (!within(offer.dates, part.constraints.dates as DateRange)) return `its days are not within those of the ${entry.service}`
@@ -796,14 +754,12 @@ export class TripPlanner {
       : { ...part.constraints, maxAmount: planned.offer.price, dates: planned.offer.dates }
     let delegation: IssuedDelegation | undefined
     if (this.options.trust) {
-      const arbiter = this.decisionOf(agent.did, SERVICE_SKILL[s])?.arbiter
-      if (!arbiter || !root) return this.refuse('execute_plan', `${agent.name} has no arbiter in common with the mandate`).refused
+      if (!root) return this.refuse('execute_plan', `Alice signed no root for the ${s}`).refused
       const target: DelegationTarget = {
         did: agent.did,
         name: agent.name,
         action,
         schemas: ssiExtensionOf(agent.card ?? {})?.params.actions ?? {},
-        arbiter: arbiter.did,
       }
       const plan = planDelegation(root, target)
       if (!plan.ok) return this.refuse('execute_plan', plan.errors.join('; ')).refused
@@ -812,12 +768,13 @@ export class TripPlanner {
       const leaf = await recordEntry(this.options.assistant.actor, this.options.assistant.identifier, this.options.client.taskLog, {
         taskId: this.options.taskId,
         step: 'delegation',
-        payload: { delegation: delegation!.jwt },
+        // With the agent's signed card, whose rules the delegation narrows its root under: an audit needs both.
+        payload: { delegation: delegation!.jwt, card: agent.card },
       })
       const narrows = approval ? `Alice's approval of the ${s} (D0′), which pins the offer and the agent,` : `the root of the ${s}`
       this.step(
         `D1 → ${agent.name}: ${action}, budget ${formatMoney(delegation!.budget)}${part.constraints.refundable === true ? ', refundable' : ''}, ` +
-          `narrows ${narrows} under the agent's schema, bound to this task, disputes to ${arbiter.name}, ` +
+          `narrows ${narrows} under the agent's schema, bound to this task, ` +
           `valid until ${delegation!.expiresAt.slice(11, 16)} UTC (leaf ${leaf.hash.slice(0, 18)}…)`,
       )
     }
@@ -846,7 +803,7 @@ export class TripPlanner {
     this.bookings.push(booking)
     if (delegation) {
       this.step(
-        `${agent.name} verified the chain Alice → AI Assistant → ${agent.name}, its arbiter and the request, ` +
+        `${agent.name} verified the chain Alice → AI Assistant → ${agent.name} and the request, ` +
           `and reserved ${formatMoney(confirmation.price)} of ${formatMoney(delegation.budget)}`,
       )
     }

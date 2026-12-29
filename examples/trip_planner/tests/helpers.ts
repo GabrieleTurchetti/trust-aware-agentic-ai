@@ -16,20 +16,20 @@ export const TEST_CHAIN_PORTS = {
   trust: 8572,
   mandate: 8573,
   run: 8574,
-  dispute: 8575,
+  audit: 8575,
   attacks: 8578,
 } as const
 
 /**
  * Agent ports of the test files: 9411 and up, ten per file, apart from the
- * demo's 9401 to 9408.
+ * demo's 9401 to 9407.
  */
 export const TEST_AGENT_PORTS = {
   setup: agentPorts(9411),
   trust: agentPorts(9421),
   mandate: agentPorts(9431),
   run: agentPorts(9441),
-  dispute: agentPorts(9451),
+  audit: agentPorts(9451),
   attacks: agentPorts(9461),
 } as const
 
@@ -39,7 +39,7 @@ export const TEST_ISSUERS_WEB_PORTS = {
   trust: 9429,
   mandate: 9439,
   run: 9449,
-  dispute: 9459,
+  audit: 9459,
   attacks: 9469,
 } as const
 
@@ -52,7 +52,6 @@ function agentPorts(first: number): Record<AgentId, number> {
     'flight-b': first + 4,
     'hotel-b': first + 5,
     'hotel-c': first + 6,
-    'hotel-d': first + 7,
   }
 }
 

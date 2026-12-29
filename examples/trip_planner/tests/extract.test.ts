@@ -29,7 +29,6 @@ import { ALICE_REQUEST } from '../world/cast.js'
 
 const eur = (amount: number) => ({ amount, currency: 'EUR' })
 const ASSISTANT = 'did:ethr:development:0x03e8d4e5a7c2e2f0d1b3c5a7e9f1b3d5c7e9a1b3c5d7e9f1a3b5c7d9e1f3a5b7c9'
-const ARBITER = { did: 'did:ethr:development:0x02a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90', name: 'Consumer Arbitration Board' }
 const TRIP = { from: '2026-12-12', to: '2026-12-14' }
 
 /** What the model must propose for Alice's request. */
@@ -86,8 +85,8 @@ describe("the extraction of Alice's mandate", () => {
     assert.deepEqual(JSON.parse(extraction.raw), ALICE_PROPOSAL)
   })
 
-  it('builds the mandate request by code: the traveller from her profile, the strict defaults, the arbiters of the assistant, 7 days', () => {
-    const request = mandateRequestFrom(ALICE_PROPOSAL, { delegate: ASSISTANT, arbiters: [ARBITER] })
+  it('builds the mandate request by code: the traveller from her profile, the strict defaults, 7 days', () => {
+    const request = mandateRequestFrom(ALICE_PROPOSAL, { delegate: ASSISTANT })
     assert.deepEqual(request, {
       delegate: ASSISTANT,
       traveller: 'Alice',
@@ -101,7 +100,6 @@ describe("the extraction of Alice's mandate", () => {
         { component: 'currency', required: true, dates: TRIP },
       ],
       validityDays: 7,
-      arbiters: [ARBITER],
     })
     assert.deepEqual(mandateRequestErrors(request), [])
   })
@@ -115,7 +113,7 @@ describe("the extraction of Alice's mandate", () => {
           { component: 'flight', cap: eur(350) },
         ],
       },
-      { delegate: ASSISTANT, arbiters: [ARBITER], validityDays: 3 },
+      { delegate: ASSISTANT, validityDays: 3 },
     )
     assert.deepEqual(request.components, [
       { component: 'flight', required: true, dates: TRIP, cap: eur(350), nonRefundableAllowed: false },
@@ -222,7 +220,7 @@ describe("the extraction of Alice's mandate", () => {
     ])
     // What the model left out takes the strict default: a booking must be refundable, and the trip needs it.
     assert.deepEqual(review.proposal!.components, [{ component: 'hotel', cap: eur(450) }, { component: 'currency' }])
-    const request = mandateRequestFrom(review.proposal!, { delegate: ASSISTANT, arbiters: [ARBITER] })
+    const request = mandateRequestFrom(review.proposal!, { delegate: ASSISTANT })
     assert.deepEqual(request.components[0], { component: 'hotel', required: true, dates: TRIP, cap: eur(450), nonRefundableAllowed: false })
   })
 })

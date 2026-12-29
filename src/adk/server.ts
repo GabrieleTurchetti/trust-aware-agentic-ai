@@ -28,9 +28,8 @@
  * - the verified request reaches the agent in the request metadata, under the
  *   extension URI, where {@link verifiedCaller} reads it: the caller, the
  *   task, and for a delegated action the action, its constraints, the
- *   principal, the arbiter of disputes and the reservation. The handler
- *   replaces whatever the client put there, so the agent cannot be fooled by
- *   it;
+ *   principal and the reservation. The handler replaces whatever the client
+ *   put there, so the agent cannot be fooled by it;
  * - the extension is activated with the A2A 0.3 header `X-A2A-Extensions`;
  *   the server also accepts the A2A 1.0 name, `A2A-Extensions`, and answers
  *   with both.
@@ -77,12 +76,12 @@ import {
 } from '../challenge.js'
 import type { ActionSchemas, Money } from '../constraints.js'
 import { answerCosignRequest } from '../cosign.js'
-import { authorizeDelegatedRequest, SpendingLedger, type SpendingReservation } from '../delegation.js'
+import { actionRequestOf, authorizeDelegatedRequest, SpendingLedger, type SpendingReservation } from '../delegation.js'
 import type { CheckResult } from '../events.js'
 import { leafHash } from '../merkle.js'
 import { newSalt, saltedHash, signReceipt, signRecord, signSubtreeRoot, TaskLog, verifyReceipt } from '../tasklog.js'
 import { REASON, type StatusChecker } from '../verification.js'
-import { actionRequestOf, answerPayload } from './parts.js'
+import { answerPayload } from './parts.js'
 
 /** Path of the JSON-RPC endpoint, relative to the agent's base URL. */
 export const JSONRPC_PATH = 'jsonrpc'
@@ -110,8 +109,6 @@ export interface VerifiedRequestMetadata {
   principal?: string
   /** Hashes of the delegations of the chain, root first. */
   delegations?: string[]
-  /** The arbiter of disputes the chain names, when the agent declares the arbiters it accepts. */
-  arbiter?: string
   /** The amount reserved under the chain's budgets: confirmed if the task completes, released if it fails. */
   reservation?: { id: string; amount: Money }
 }
@@ -174,12 +171,6 @@ export interface ServeSsiAgentOptions {
   callerRequirements?: CallerRequirements
   /** The schema of each action the agent executes, published in its card: the rules of its delegations. */
   actions?: ActionSchemas
-  /**
-   * DIDs of the arbiters the agent accepts for disputes about its delegated
-   * actions, published in its card. When given, a chain must name one of
-   * them in the terms of its last delegation, among those its root lists.
-   */
-  acceptedArbiters?: string[]
   /** Reads the status bits of delegations; required for revocable delegations. */
   statusChecker?: StatusChecker
   /** What the agent spent under each delegation (default: in memory). */
@@ -364,7 +355,6 @@ class SsiInterceptor {
           ledger: this.options.ledger,
           ...(this.options.statusChecker ? { statusChecker: this.options.statusChecker } : {}),
           ...(requirements ? { maxDepth: requirements.maxDelegationDepth } : {}),
-          ...(this.options.acceptedArbiters ? { acceptedArbiters: this.options.acceptedArbiters } : {}),
         },
       )
       if (!authorization.ok) this.refuse('delegation chain', caller, authorization)
@@ -391,7 +381,6 @@ class SsiInterceptor {
             constraints: action.constraints,
             principal: authorization.principal!,
             delegations: authorization.chain!.map((link) => link.hash),
-            ...(authorization.arbiter ? { arbiter: authorization.arbiter } : {}),
           }
         : {}),
       ...(reservation ? { reservation: { id: reservation.id, amount: reservation.amount } } : {}),
@@ -535,7 +524,6 @@ async function buildAgentCard(agent: BaseAgent, rpcUrl: string, options: ServeSs
       attestedSkills: options.attestedSkills ?? options.card.skills.map((s) => s.id),
       ...(options.callerRequirements ? { callerRequirements: options.callerRequirements } : {}),
       ...(options.actions ? { actions: options.actions } : {}),
-      ...(options.acceptedArbiters ? { acceptedArbiters: [...options.acceptedArbiters] } : {}),
     },
     { required: trust },
   )

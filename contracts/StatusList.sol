@@ -8,8 +8,8 @@ import {IERC1056} from "./IERC1056.sol";
 ///         address its did:ethr names. Bit `index` of the bitstring is the status
 ///         of the credential whose `credentialStatus.statusListIndex` is `index`:
 ///         0 means valid, 1 means revoked. The same list serves every kind of
-///         credential an identity issues: skill credentials, delegations,
-///         endorsements, rulings.
+///         credential an identity issues: skill credentials, delegations and
+///         endorsements.
 ///
 ///         Only the current owner of the identity in the ERC-1056 registry can
 ///         change its bits. The list stays the same after an owner change, so

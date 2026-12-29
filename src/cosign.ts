@@ -5,9 +5,10 @@
  * computes the root of its task tree (tasklog.ts) and asks each server for a
  * co-signature: it sends the root, the tree size, the server's own
  * `subtree-root` leaf and the inclusion proof of that leaf. The server checks
- * that the leaf is one it signed and that the proof leads to the root, and
- * only then signs a `cosignature` record of (task, root, size): its own
- * record of the conversation is in that root.
+ * that the leaf is one it signed, that it is the root of the whole
+ * conversation in its own log, and that the proof leads from it to the task
+ * root. Only then does it sign a `cosignature` record of (task, root, size):
+ * every message of the conversation is under that root.
  *
  * There is a deadline (5 s by default): whoever has not answered by then is
  * recorded as missing, a refusal is recorded with its reason, and nobody can
@@ -21,7 +22,7 @@ import type { Actor } from './actor.js'
 import { anchorTaskRoot, type AnchorTransaction, type TaskAnchorLocation } from './anchor.js'
 import { type CosignatureMessage, type CosignRefusal, type CosignRequest, parseSsiMessage } from './challenge.js'
 import { inclusionProof, leafHash, type MerkleHash, verifyInclusion } from './merkle.js'
-import { type LogClaims, type LogTree, type RecordVerification, signRecord, type TaskLog, verifyRecord } from './tasklog.js'
+import { conversationTree, type LogClaims, type LogTree, type RecordVerification, signRecord, type TaskLog, verifyRecord } from './tasklog.js'
 import { REASON } from './verification.js'
 
 /** Default time the servers have to co-sign: 5 seconds. */
@@ -59,9 +60,13 @@ export async function verifyCosignature(
 }
 
 /**
- * The server side: answers a co-sign request with a co-signature if the leaf
- * is a subtree root it signed (it is in its log) and the proof leads from it
- * to the root; with a refusal otherwise. The co-signature is recorded.
+ * The server side: answers a co-sign request with a co-signature if its own
+ * entries are in the tree, with a refusal otherwise. They are when the leaf
+ * is a subtree root it signed (it is in its log), that root covers the whole
+ * conversation as the server's log has it now, and the proof leads from the
+ * leaf to the task root. An earlier root of the conversation is refused: the
+ * messages after it, e.g. a confirmation, would be missing from the task
+ * root. The co-signature is recorded.
  */
 export async function answerCosignRequest(
   actor: Actor,
@@ -70,10 +75,11 @@ export async function answerCosignRequest(
   request: CosignRequest,
 ): Promise<CosignatureMessage | CosignRefusal> {
   const refuse = (reason: string): CosignRefusal => ({ type: 'cosign-refusal', did: identifier.did, reason })
-  const hash = leafHash(request.leaf)
-  const mine = log.get(request.taskId, hash)
+  const mine = log.get(request.taskId, leafHash(request.leaf))
   if (mine?.claims.kind !== 'subtree-root' || mine.claims.iss !== identifier.did) return refuse('not a subtree root of mine')
-  if (!verifyInclusion(hash, { index: request.index, size: request.size, path: request.path }, request.root)) {
+  const conversation = conversationTree(log, request.taskId, mine.claims.aud!, identifier.did)
+  if (mine.claims.root !== conversation.root || mine.claims.size !== conversation.size) return refuse('not the root of the whole conversation')
+  if (!verifyInclusion(request.leaf, { index: request.index, size: request.size, path: request.path }, request.root)) {
     return refuse(REASON.proofInvalid)
   }
   const cosignature = await signCosignature(actor, identifier, { taskId: request.taskId, root: request.root, size: request.size })

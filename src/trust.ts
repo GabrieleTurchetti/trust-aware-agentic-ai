@@ -31,16 +31,14 @@
  * it. What lies beyond a cap is ignored and the walk is marked truncated: a
  * cap can only lower a score.
  *
- * Agent score = issuer score × Π(1 − W_AGENT·t), over the rulings against the
- * agent for the skill in the `RulingRegistry` (rulings.ts) that found it at
- * fault, are not revoked and are at most 365 days old; t is the verifier's
- * trust in the ruling's arbiter (arbiters.ts). The positive score comes
- * first, then the rulings, once. Rulings never lower an issuer's score, nor
- * the scores of its other agents: an issuer answers for its agents through
- * its endorsers, who can read the registry and withdraw their endorsements.
- * The agent is accepted when its score reaches the bar of the action's level
- * of risk (risk.ts): 0.5 for a quote, 0.6, 0.7 and 0.8 for a low, medium and
- * high booking.
+ * The score of an agent for a skill is the score, for that skill, of the
+ * issuer of its SkillCredential. The agent is accepted when it reaches the
+ * bar of the action's level of risk (risk.ts): 0.5 for a quote, 0.6, 0.7 and
+ * 0.8 for a low, medium and high booking.
+ *
+ * The score says nothing about how the agent behaved. An agent that
+ * misbehaves stays trusted until its issuer revokes its credential, or until
+ * an endorser revokes its endorsement of that issuer.
  *
  * A fixed list of trusted issuers is the special case with anchors and no
  * endorsements ({@link fixedListPolicy}).
@@ -50,7 +48,6 @@ import { performance } from 'node:perf_hooks'
 import type { Actor } from './actor.js'
 import { type Endorsement, type EndorsementListing, type EndorsementSource, verifyEndorsementSignature } from './endorsements.js'
 import { resolveDidDocument } from './identity.js'
-import type { RulingSource } from './rulings.js'
 import { REASON, type StatusChecker, type TrustEvaluation, type TrustEvaluator } from './verification.js'
 
 // ---------------------------------------------------------------------------
@@ -433,82 +430,38 @@ export class WebOfTrust {
 }
 
 // ---------------------------------------------------------------------------
-// Rulings
-// ---------------------------------------------------------------------------
-
-/**
- * Weight of a ruling against an agent: a ruling by an arbiter the verifier
- * trusts fully (t = 1) multiplies the agent's score by 1 − W_AGENT = 0.5.
- *
- * Why 0.5: 1 − W_AGENT < BARS.low (0.5 < 0.6, risk.ts). One ruling by a fully
- * trusted arbiter keeps even an agent certified by an anchor (issuer score 1)
- * out of every booking; it can still give quotes (bar 0.5). Two such rulings
- * (0.25) keep it out of quotes as well.
- */
-export const W_AGENT = 0.5
-
-function arbiterTrustValue(t: number): number {
-  if (!Number.isFinite(t) || t < 0 || t > 1) throw new Error(`the trust in an arbiter is between 0 and 1, got ${t}`)
-  return t
-}
-
-/** What one ruling multiplies the agent's score by: 1 − W_AGENT·t, t ∈ [0, 1] being the trust in its arbiter. */
-export function rulingFactor(t: number): number {
-  return roundScore(1 - W_AGENT * arbiterTrustValue(t))
-}
-
-/**
- * Agent score = issuer score × Π(1 − W_AGENT·t), one t per ruling that counts
- * against the agent: the positive score first, then the rulings, once.
- */
-export function agentScoreAfterRulings(issuerScore: number, trustInArbiters: readonly number[]): number {
-  return roundScore(trustInArbiters.reduce((score, t) => score * (1 - W_AGENT * arbiterTrustValue(t)), issuerScore))
-}
-
-// ---------------------------------------------------------------------------
 // Decision
 // ---------------------------------------------------------------------------
 
 export interface TrustEvaluatorOptions {
-  /** Minimum agent score: the bar of the action's level of risk (`BARS`, risk.ts). */
+  /** Minimum score: the bar of the action's level of risk (`BARS`, risk.ts). */
   threshold: number
-  /** The rulings against the agent, e.g. `registryRulingSource` (rulings.ts); without it, agent score = issuer score. */
-  rulings?: RulingSource
 }
 
 /**
- * A {@link TrustEvaluator} for `verifyPresentation`. First the positive
- * score: the issuer's score in the verifier's Web of Trust. Then the rulings,
- * once: agent score = issuer score × Π(1 − W_AGENT·t). The agent is accepted
- * when its score reaches the threshold. Reasons: `accepted`, `no trust path`
- * (issuer score 0), `trust score below threshold`. The details are the
- * decision record: the issuer score, every ruling counted (its hash, arbiter,
- * t and factor), and the agent score.
+ * A {@link TrustEvaluator} for `verifyPresentation`: the score, for the
+ * skill, of the issuer of the agent's credential in the verifier's Web of
+ * Trust. The agent is accepted when it reaches the threshold. Reasons:
+ * `accepted`, `no trust path` (score 0), `trust score below threshold`. The
+ * details are the decision record: the score, the threshold and the paths.
  */
 export function trustEvaluator(web: WebOfTrust, options: TrustEvaluatorOptions): TrustEvaluator {
-  return async ({ holder, issuer, skill }): Promise<TrustEvaluation> => {
-    const issuerScore = await web.scoreIssuer(issuer, skill)
-    // An issuer score of 0 stays 0 whatever the rulings: they are not read.
-    const rulings = options.rulings && issuerScore.score > 0 ? await options.rulings(holder, skill) : undefined
-    const counted = rulings?.counted ?? []
-    const score = agentScoreAfterRulings(issuerScore.score, counted.map((r) => r.t))
+  return async ({ issuer, skill }): Promise<TrustEvaluation> => {
+    const { score, anchor, paths, truncated, durationMs } = await web.scoreIssuer(issuer, skill)
     const ok = score + EPSILON >= options.threshold
     return {
       ok,
-      reason: ok ? REASON.accepted : issuerScore.score === 0 ? REASON.noTrustPath : REASON.belowThreshold,
+      reason: ok ? REASON.accepted : score === 0 ? REASON.noTrustPath : REASON.belowThreshold,
       score,
       details: {
         issuer,
         skill,
-        issuerScore: issuerScore.score,
-        anchor: issuerScore.anchor,
-        rulings: counted.map(({ rulingHash, arbiter, t, factor, reason }) => ({ rulingHash, arbiter, t, factor, ...(reason ? { reason } : {}) })),
-        ...(rulings && rulings.ignored.length > 0 ? { ignoredRulings: rulings.ignored } : {}),
+        anchor,
         score,
         threshold: options.threshold,
-        paths: issuerScore.paths,
-        ...(issuerScore.truncated.length > 0 ? { truncated: issuerScore.truncated } : {}),
-        scoringMs: issuerScore.durationMs,
+        paths,
+        ...(truncated.length > 0 ? { truncated } : {}),
+        scoringMs: durationMs,
       },
     }
   }

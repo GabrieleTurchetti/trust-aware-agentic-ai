@@ -1,8 +1,8 @@
 /**
  * The Web of Trust of the trip planner, as the AI Assistant sees it: the
- * exact scores of every issuer, the decision on every agent from its
+ * exact scores of every issuer, and the decision on every agent from its
  * presentation, against the bar of the booking it would be asked to make in
- * Alice's mandate (or the quote bar), and the trust in the arbiter.
+ * Alice's mandate (or the quote bar).
  */
 import assert from 'node:assert/strict'
 import path from 'node:path'
@@ -13,7 +13,6 @@ import {
   createPresentation,
   createStatusChecker,
   describeTrustPath,
-  identityAddress,
   type LocalChain,
   randomNonce,
   resolveDidDocument,
@@ -21,7 +20,6 @@ import {
   trustEvaluator,
   verifyPresentation,
   type WebOfTrust,
-  webOfTrustArbiterTrust,
 } from 'trust-aware-agentic-ai'
 import { assistantWebOfTrust } from '../assistant/policy.js'
 import { type IssuersWeb, serveIssuersWeb } from '../issuers/web.js'
@@ -115,19 +113,7 @@ describe("the trip planner's Web of Trust", { timeout: 180_000 }, () => {
     ])
   })
 
-  it('trusts the Consumer Arbitration Board t = 1: its credential, at its CredentialList service, is from an anchor for arbitration', async () => {
-    const statusChecker = createStatusChecker({ provider: assistant.actor.provider, chainId: world.deployment.network.chainId })
-    const arbiterTrust = webOfTrustArbiterTrust(assistant.actor, { web: trust, statusChecker })
-    const { dids } = world.deployment
-    const byDid = await arbiterTrust(dids.arbiter)
-    assert.deepEqual([byDid.t, byDid.issuer, byDid.credential], [1, dids.cpa, world.deployment.arbiterCredential.hash])
-    // From the address alone, as a ruling record gives it.
-    assert.equal((await arbiterTrust(identityAddress(dids.arbiter))).t, 1)
-    // Any other actor of the world holds no arbitration credential.
-    assert.deepEqual(await arbiterTrust(dids.hotel), { arbiter: identityAddress(dids.hotel), t: 0, reason: 'no arbitration credential listed' })
-  })
-
-  it('decides on every agent from its presentation, at the bar of its booking: five accepted, three rivals rejected for the expected reasons', async () => {
+  it('decides on every agent from its presentation, at the bar of its booking: four accepted, three rivals rejected for the expected reasons', async () => {
     assert.deepEqual(BAR, { [SKILL.flight]: 0.7, [SKILL.hotel]: 0.8, [SKILL.tour]: 0.6, [SKILL.currency]: 0.5 })
     const statusChecker = createStatusChecker({ provider: assistant.actor.provider, chainId: world.deployment.network.chainId })
     const decisions: Record<string, { accepted: boolean; reason: string; score?: number }> = {}

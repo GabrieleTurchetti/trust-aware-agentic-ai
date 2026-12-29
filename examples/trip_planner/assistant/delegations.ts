@@ -6,11 +6,9 @@
  * the schema the agent publishes in its signed Agent Card, and keeps all its
  * constraints: the traveller, the city, the days, the cap (the budget of the
  * booking) and, where Alice wants a refundable booking, `refundable: true`.
- * Before signing, the code checks the narrowing and that the arbiter is one
- * the root lists. Each D1 is then signed by the assistant, bound to the
- * task, valid for one hour (never beyond the root) and revocable through the
- * assistant's status list; its terms name the arbiter of disputes about the
- * booking: the first arbiter of the root that the agent accepts.
+ * Before signing, the code checks the narrowing. Each D1 is then signed by
+ * the assistant, bound to the task, valid for one hour (never beyond the
+ * root) and revocable through the assistant's status list.
  */
 import path from 'node:path'
 import {
@@ -23,7 +21,6 @@ import {
   delegationNarrowingErrors,
   issueDelegation,
   jwtHash,
-  mandateArbitersOf,
   type Money,
   StatusListIssuer,
 } from 'trust-aware-agentic-ai'
@@ -42,8 +39,6 @@ export interface DelegationTarget {
   action: Action
   /** The schemas the agent publishes in its verified Agent Card. */
   schemas: ActionSchemas
-  /** DID of the arbiter of disputes: listed in the root's terms, accepted by the agent, named in the D1's terms. */
-  arbiter: string
 }
 
 export interface PlannedDelegation {
@@ -62,8 +57,7 @@ export type DelegationPlan = { ok: true; delegation: PlannedDelegation } | { ok:
 /**
  * Plans the D1 of one booking: the root's constraints, for the target's
  * action only. The plan is refused, with every reason, when the root has no
- * budget, when the D1 would not narrow the root under the target's schema,
- * or when the root does not list the arbiter.
+ * budget, or when the D1 would not narrow the root under the target's schema.
  */
 export function planDelegation(root: Delegation, target: DelegationTarget, options: { now?: number } = {}): DelegationPlan {
   const limitError = constraintValueError('money', root.constraints[BUDGET_FIELD])
@@ -74,7 +68,6 @@ export function planDelegation(root: Delegation, target: DelegationTarget, optio
   const errors = delegationNarrowingErrors(target.schemas, target.action, root, { actions: [target.action], constraints, expiresAt }).map(
     (problem) => `${target.name}, ${target.action}: ${problem}`,
   )
-  if (!(mandateArbitersOf(root.terms) ?? []).some((a) => a.did === target.arbiter)) errors.push(`${target.name}: the root does not list the arbiter ${target.arbiter}`)
   return errors.length > 0 ? { ok: false, errors } : { ok: true, delegation: { root, target, constraints, budget, expiresAt } }
 }
 
@@ -120,7 +113,6 @@ export async function issueTaskDelegations(
       constraints: planned.constraints,
       parent: planned.root.jwt,
       taskId,
-      terms: { arbiter: planned.target.arbiter },
       ...(options.now ? { issuanceDate: options.now } : {}),
       expirationDate: new Date(planned.expiresAt),
       credentialStatus: statusList.entry(statusIndex),

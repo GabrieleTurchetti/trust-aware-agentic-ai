@@ -13,15 +13,16 @@
  *   "constraints": { "city": "London", "maxAmount": { "amount": 450, "currency": "EUR" } },
  *   "parent": "<base64url SHA-256 of the parent delegation's JWT>",
  *   "taskId": "<the task the delegation is valid in>",
- *   "terms": { "arbiter": "<DID of the arbiter of disputes>" }
+ *   "terms": { "narrows": "<hash of the root this root narrows>" }
  * }
  * ```
  *
  * Limits go in `constraints`, which every verifier checks and narrows along
  * the chain. What is not a limit goes in the optional `terms`: a JSON object,
  * signed with the rest, that the chain rules do not narrow. The parties read
- * it; the library reads two of its keys, the arbiters of disputes (`arbiters`
- * in the root, `arbiter` in the last delegation, arbiters.ts).
+ * it. The library reads one of its keys, when it audits a request
+ * (evidence.ts): with `narrows` a root names another root of the same
+ * principal that it narrows, as the approval of one booking does.
  *
  * The root of a chain (D0) has no parent and is signed by the principal
  * itself: its issuer is its `onBehalfOf`. Every other link is signed by the
@@ -47,14 +48,13 @@
  * verifier's process), the verifier confirms it when the action succeeds and
  * releases it when it fails.
  */
-import type { CredentialStatusReference, VerifiableCredential } from '@veramo/core-types'
+import type { CredentialStatusReference, DIDDocument, VerifiableCredential } from '@veramo/core-types'
 import { decodeCredentialToObject, extractIssuer } from '@veramo/utils'
 import { randomUUID } from 'node:crypto'
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import type { Actor } from './actor.js'
-import { chainArbiter } from './arbiters.js'
 import {
   ACTION_ID_PATTERN,
   type ActionSchemas,
@@ -68,7 +68,7 @@ import {
 import { CREDENTIALS_CONTEXT, credentialJwt, jwtHash } from './credentials.js'
 import type { CheckResult } from './events.js'
 import { resolveDidDocument } from './identity.js'
-import { fromBase64url } from './jws.js'
+import { fromBase64url, signedWithKeyOf } from './jws.js'
 import { REASON, type StatusChecker } from './verification.js'
 
 export const DELEGATION_CREDENTIAL_TYPE = 'DelegationCredential'
@@ -106,7 +106,7 @@ export interface DelegationInput {
   parent?: VerifiableCredential | string
   /** The task the delegation is valid in. */
   taskId?: string
-  /** What is not a limit, e.g. the arbiters of disputes: signed, never narrowed by the chain rules. */
+  /** What is not a limit, e.g. whether the task can go ahead without the action: signed, never narrowed by the chain rules. */
   terms?: DelegationTerms
   issuanceDate?: Date
   /** Defaults to one hour after the issuance date, or the parent's expiry if sooner. */
@@ -454,6 +454,29 @@ export class SpendingLedger {
 // Verifying a request made under a chain
 // ---------------------------------------------------------------------------
 
+/** A delegated action asked for in a request. */
+export interface ActionRequest {
+  action: string
+  /** The request's parameters, as a constraint set (e.g. `maxAmount`: the most it may spend). */
+  constraints: Record<string, unknown>
+  /** The whole data of the part, e.g. with the offer being booked. */
+  data: Record<string, unknown>
+}
+
+/**
+ * The delegated action a request asks for, from the (untrusted) parts of its
+ * message: the first data part with a string `action` and an object
+ * `constraints`.
+ */
+export function actionRequestOf(parts: unknown): ActionRequest | undefined {
+  for (const part of Array.isArray(parts) ? (parts as unknown[]) : []) {
+    if (!isObject(part) || part.kind !== 'data' || !isObject(part.data)) continue
+    const { action, constraints } = part.data
+    if (typeof action === 'string' && isObject(constraints)) return { action, constraints, data: part.data }
+  }
+  return undefined
+}
+
 /** A request to act under a delegation chain, as the verifier received and authenticated it. */
 export interface DelegatedRequest {
   /** The DID that signed the request: the caller the verifier authenticated. */
@@ -472,26 +495,36 @@ export interface DelegatedRequest {
   authorization?: string
 }
 
-export interface VerifyDelegationOptions {
+/**
+ * How a verifier checks delegations. By default as they stand now; an audit
+ * checks a past request, with the keys and the time of the request.
+ */
+export interface DelegationCheckOptions {
+  /**
+   * Reads the status bits; required for delegations with a status entry.
+   * With `false` revocation is not checked: a status bit tells whether a
+   * delegation is revoked now, not whether it was when a past request was made.
+   */
+  statusChecker?: StatusChecker | false
+  /**
+   * The DID document that must list the key of a delegation's signature, by
+   * the DID of its issuer, e.g. as it was at the block of an anchor
+   * (`resolveDidDocumentAt`). By default, the issuer's current document.
+   */
+  documentOf?: (did: string) => Promise<DIDDocument>
+  /** Tolerated clock difference for the start of validity, in seconds (default 30). */
+  clockSkewSeconds?: number
+  /** When the delegations must be valid, ms since the epoch (default: now). */
+  now?: number
+}
+
+export interface VerifyDelegationOptions extends DelegationCheckOptions {
   /** The verifier's own action schemas, as its Agent Card publishes them: the rules come from here only. */
   schemas: ActionSchemas
-  /** Reads the status bits; required for delegations with a status entry. */
-  statusChecker?: StatusChecker
   /** Longest accepted chain, root included (default {@link DEFAULT_MAX_DELEGATION_DEPTH}). */
   maxDepth?: number
   /** The last delegation must name a task (default `true`). */
   requireTaskId?: boolean
-  /** Tolerated clock difference for the start of validity, in seconds (default 30). */
-  clockSkewSeconds?: number
-  /** Clock (ms since the epoch), for tests. */
-  now?: number
-  /**
-   * DIDs of the arbiters the verifier accepts for disputes about its actions,
-   * as its Agent Card publishes them. When given, the last delegation must
-   * name one of them in its terms, among the arbiters its root lists
-   * ({@link chainArbiter}).
-   */
-  acceptedArbiters?: readonly string[]
 }
 
 export interface DelegationVerification extends CheckResult {
@@ -499,15 +532,30 @@ export interface DelegationVerification extends CheckResult {
   chain?: Delegation[]
   /** The principal on whose behalf the request is made, when accepted. */
   principal?: string
-  /** The arbiter of disputes the chain names, when the verifier checked it (`acceptedArbiters`). */
-  arbiter?: string
 }
 
-/** Verifies the signature of a delegation JWT with its issuer's current key, then reads it. */
+/**
+ * Verifies the signature of a delegation JWT, then reads it. The key is the
+ * issuer's current one or, with `documentOf`, one that this document lists.
+ */
 export async function verifyDelegationSignature(
   verifier: Actor,
   jwt: string,
+  options: Pick<DelegationCheckOptions, 'documentOf'> = {},
 ): Promise<{ ok: true; delegation: Delegation } | { ok: false; reason: string; message: string }> {
+  if (options.documentOf) {
+    const parsed = parseDelegation(jwt)
+    if (!parsed.ok) return { ok: false, reason: REASON.delegationInvalid, message: parsed.reason }
+    const { issuer } = parsed.delegation
+    let document: DIDDocument
+    try {
+      document = await options.documentOf(issuer)
+    } catch (e) {
+      return { ok: false, reason: REASON.resolution, message: (e as Error).message }
+    }
+    if (signedWithKeyOf(document, jwt)) return parsed
+    return { ok: false, reason: REASON.delegationSignature, message: `not signed with a key of the document of ${issuer}` }
+  }
   let verified = false
   try {
     const result = await verifier.agent.verifyCredential({
@@ -538,8 +586,9 @@ function validityFailure(links: Delegation[], now: number, skewMs: number): Link
   return undefined
 }
 
-/** The first link that is revoked, or whose status cannot be read, if any. */
-async function statusFailure(verifier: Actor, links: Delegation[], statusChecker: StatusChecker | undefined): Promise<LinkFailure | undefined> {
+/** The first link that is revoked, or whose status cannot be read, if any; none when the check is off (`false`). */
+async function statusFailure(verifier: Actor, links: Delegation[], statusChecker: StatusChecker | false | undefined): Promise<LinkFailure | undefined> {
+  if (statusChecker === false) return undefined
   for (const [link, delegation] of links.entries()) {
     if (!delegation.credential.credentialStatus) continue
     if (!statusChecker) return { reason: REASON.statusUnavailable, details: { link, credentialStatus: delegation.credential.credentialStatus } }
@@ -570,7 +619,8 @@ function describe(link: Delegation) {
  * verifier's own schemas. In order:
  *
  * 1. the chain is present and not longer than `maxDepth`;
- * 2. every link is a delegation signed with its issuer's current key, valid now;
+ * 2. every link is a delegation signed with its issuer's current key (or a
+ *    key of `documentOf`), valid now (or at `now`);
  * 3. the root is signed by the principal (issuer = `onBehalfOf`); every other
  *    link names the link before it as `parent`, is signed by its delegate and
  *    acts for the same principal;
@@ -584,9 +634,7 @@ function describe(link: Delegation) {
  *    (actions, expiry, constraints);
  * 7. the action is delegated by the last delegation, and the request's
  *    parameters narrow its constraints;
- * 8. with `acceptedArbiters`: the last delegation names an arbiter that the
- *    root lists and the verifier accepts;
- * 9. no link is revoked.
+ * 8. no link is revoked (unless `statusChecker` is `false`).
  *
  * Spending is checked separately, see {@link authorizeDelegatedRequest}.
  */
@@ -614,7 +662,7 @@ export async function verifyDelegationChain(
   // 2. Signatures and validity periods.
   const links: Delegation[] = []
   for (const [link, jwt] of chain.entries()) {
-    const signed = await verifyDelegationSignature(verifier, jwt)
+    const signed = await verifyDelegationSignature(verifier, jwt, options)
     if (!signed.ok) return fail(signed.reason, { link, message: signed.message })
     links.push(signed.delegation)
   }
@@ -683,15 +731,7 @@ export async function verifyDelegationChain(
   const outside = narrowingErrors(schema, leaf.constraints, request.constraints)
   if (outside.length > 0) return fail(REASON.requestOutsideDelegation, { errors: outside })
 
-  // 8. The arbiter of disputes.
-  let arbiter: string | undefined
-  if (options.acceptedArbiters !== undefined) {
-    const named = chainArbiter(links, options.acceptedArbiters)
-    if (!named.ok) return fail(REASON.arbiterRefused, { message: named.message, accepted: [...options.acceptedArbiters] })
-    arbiter = named.arbiter
-  }
-
-  // 9. Revocation.
+  // 8. Revocation.
   const revoked = await statusFailure(verifier, links, options.statusChecker)
   if (revoked) return fail(revoked.reason, revoked.details)
 
@@ -699,28 +739,23 @@ export async function verifyDelegationChain(
     ok: true,
     reason: REASON.delegationVerified,
     durationMs: elapsed(),
-    details: { action: request.action, principal: root.onBehalfOf, chain: links.map(describe), ...(arbiter ? { arbiter } : {}) },
+    details: { action: request.action, principal: root.onBehalfOf, chain: links.map(describe) },
     chain: links,
     principal: root.onBehalfOf,
-    ...(arbiter ? { arbiter } : {}),
   }
 }
 
-export interface VerifyMandateOptions {
+export interface VerifyMandateOptions extends DelegationCheckOptions {
   /** The DID the mandate must be addressed to: the verifier's own. */
   delegate: string
-  statusChecker?: StatusChecker
-  /** Tolerated clock difference for the start of validity, in seconds (default 30). */
-  clockSkewSeconds?: number
-  /** Clock (ms since the epoch), for tests. */
-  now?: number
 }
 
 /**
  * Verifies a mandate received from a principal, before acting on it or
  * delegating it further: a root delegation (no parent), signed by the
  * principal itself (issuer = `onBehalfOf`) with its current key, addressed to
- * `delegate`, valid now and not revoked.
+ * `delegate`, valid now and not revoked. An audit checks a past one, with
+ * {@link DelegationCheckOptions}.
  */
 export async function verifyMandate(verifier: Actor, mandate: unknown, options: VerifyMandateOptions): Promise<DelegationVerification> {
   const start = performance.now()
@@ -732,7 +767,7 @@ export async function verifyMandate(verifier: Actor, mandate: unknown, options: 
     details,
   })
   if (!isString(mandate)) return fail(REASON.delegationMissing)
-  const signed = await verifyDelegationSignature(verifier, mandate)
+  const signed = await verifyDelegationSignature(verifier, mandate, options)
   if (!signed.ok) return fail(signed.reason, { message: signed.message })
   const root = signed.delegation
   const invalid = validityFailure([root], options.now ?? Date.now(), (options.clockSkewSeconds ?? 30) * 1000)

@@ -210,16 +210,10 @@ export async function deployTaskAnchor(deployer: Wallet, registry: string): Prom
   return (await deployContract(deployer, abi as InterfaceAbi, bytecode, [registry])).address
 }
 
-/** Deploys `contracts/RulingRegistry.sol`, bound to the ERC-1056 registry at `registry`. */
-export async function deployRulingRegistry(deployer: Wallet, registry: string): Promise<string> {
-  const { abi, bytecode } = readArtifact('RulingRegistry')
-  return (await deployContract(deployer, abi as InterfaceAbi, bytecode, [registry])).address
-}
-
 /** The contracts of the trust layer. */
-export type TrustContractName = 'registry' | 'statusList' | 'taskAnchor' | 'rulingRegistry'
+export type TrustContractName = 'registry' | 'statusList' | 'taskAnchor'
 
-/** The four contracts of the trust layer. */
+/** The three contracts of the trust layer. */
 export interface TrustContracts {
   /** ERC-1056 registry address. */
   registry: string
@@ -227,15 +221,13 @@ export interface TrustContracts {
   statusList: string
   /** TaskAnchor contract address. */
   taskAnchor: string
-  /** RulingRegistry contract address. */
-  rulingRegistry: string
   /** One receipt per deployment, e.g. for gas measurements. */
   deployments: Record<TrustContractName, DeploymentReceipt>
 }
 
 /**
- * Deploys the ERC-1056 registry, then the StatusList, TaskAnchor and
- * RulingRegistry contracts, all three bound to it, from `deployer`.
+ * Deploys the ERC-1056 registry, then the StatusList and TaskAnchor
+ * contracts, both bound to it, from `deployer`.
  */
 export async function deployTrustContracts(deployer: Wallet): Promise<TrustContracts> {
   const registry = await deployContract(deployer, EthereumDIDRegistry.abi, EthereumDIDRegistry.bytecode)
@@ -245,13 +237,11 @@ export async function deployTrustContracts(deployer: Wallet): Promise<TrustContr
   }
   const statusList = await bound('StatusList')
   const taskAnchor = await bound('TaskAnchor')
-  const rulingRegistry = await bound('RulingRegistry')
   return {
     registry: registry.address,
     statusList: statusList.address,
     taskAnchor: taskAnchor.address,
-    rulingRegistry: rulingRegistry.address,
-    deployments: { registry, statusList, taskAnchor, rulingRegistry },
+    deployments: { registry, statusList, taskAnchor },
   }
 }
 
@@ -270,7 +260,7 @@ export interface ChainSetup extends TrustContracts {
   stop(): Promise<void>
 }
 
-/** Starts the chain and deploys the four contracts with Hardhat account #0. */
+/** Starts the chain and deploys the three contracts with Hardhat account #0. */
 export async function setupLocalChain(options: StartChainOptions = {}): Promise<ChainSetup> {
   const chain = await startLocalChain(options)
   try {

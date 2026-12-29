@@ -9,16 +9,18 @@ import { after, before, describe, it } from 'node:test'
 import {
   anchorTask,
   answerCosignRequest,
-  buildEvidence,
   type ChainSetup,
   collectCosignatures,
+  type CosignRequest,
   type CosignTarget,
   conversationTree,
   ethereumAddressOf,
   fundAddress,
+  inclusionProof,
   isSalt,
   leafHash,
   type LogEntry,
+  merkleRoot,
   newSalt,
   nestedRootOf,
   orderLeaves,
@@ -33,7 +35,6 @@ import {
   revertReason,
   saltedHash,
   setupLocalChain,
-  signCosignature,
   signReceipt,
   signRecord,
   signSubtreeRoot,
@@ -41,7 +42,6 @@ import {
   TaskLog,
   taskTree,
   verifyCosignature,
-  verifyEvidence,
   verifyInclusion,
   verifyNestedInclusion,
   verifyReceipt,
@@ -51,7 +51,7 @@ import {
 } from 'trust-aware-agentic-ai'
 import { closeActors, createActors, TEST_PORTS, type TestActor, tempDir } from './helpers.js'
 
-const NAMES = ['assistant', 'hotel', 'tours', 'silent', 'arbiter'] as const
+const NAMES = ['assistant', 'hotel', 'tours', 'silent'] as const
 type Name = (typeof NAMES)[number]
 
 describe('salted payload hashes', () => {
@@ -232,16 +232,17 @@ describe('the signed task log on a local chain', { timeout: 180_000 }, () => {
 
     // From the hotel's confirmation, through the hotel's root, to the task root.
     const proof = proveNested(logs.assistant, taskId, did('assistant'), did('hotel'), leafHash(confirmationLeaf))
-    assert.equal(verifyNestedInclusion(leafHash(confirmationLeaf), proof, tree.root), true)
-    const nested = nestedRootOf(leafHash(confirmationLeaf), proof)
+    assert.equal(verifyNestedInclusion(confirmationLeaf, proof, tree.root), true)
+    const nested = nestedRootOf(confirmationLeaf, proof)
     assert.equal(nested.ok && nested.subtree.iss, did('hotel'))
-    // Another leaf, another subtree root or another root: no.
-    assert.equal(verifyNestedInclusion(leafHash(entry.record), proof, tree.root), false)
+    // Another leaf, another subtree root or another root: no. Nor the leaf's hash instead of the leaf.
+    assert.equal(verifyNestedInclusion(entry.record, proof, tree.root), false)
+    assert.equal(verifyNestedInclusion(leafHash(confirmationLeaf), proof, tree.root), false)
     const toursRoot = logs.assistant.subtreeRoot(taskId, did('tours'), did('assistant'))!
-    assert.equal(verifyNestedInclusion(leafHash(confirmationLeaf), { ...proof, subtreeRoot: toursRoot.record }, tree.root), false)
-    assert.equal(verifyNestedInclusion(leafHash(confirmationLeaf), proof, leafHash('another root')), false)
+    assert.equal(verifyNestedInclusion(confirmationLeaf, { ...proof, subtreeRoot: toursRoot.record }, tree.root), false)
+    assert.equal(verifyNestedInclusion(confirmationLeaf, proof, leafHash('another root')), false)
     // The assistant's own entries are leaves of the task tree itself.
-    assert.equal(verifyInclusion(entry.hash, proveIn(tree, entry.hash), tree.root), true)
+    assert.equal(verifyInclusion(entry.record, proveIn(tree, entry.hash), tree.root), true)
   })
 
   it('keeps the log in a folder, one file per task, with payloads and salts', () => {
@@ -251,6 +252,47 @@ describe('the signed task log on a local chain', { timeout: 180_000 }, () => {
     assert.deepEqual(after.map((e: LogEntry) => [e.hash, e.salt]), before.map((e) => [e.hash, e.salt]))
     assert.equal(taskTree(reopened, taskId, did('assistant')).root, taskTree(logs.assistant, taskId, did('assistant')).root)
     assert.throws(() => reopened.record(confirmationLeaf, { payload: { status: 'confirmed', price: 520 }, salt: newSalt() }), /do not match/)
+  })
+
+  it('an agent co-signs a root only when its whole conversation is under it', async () => {
+    const task = randomTaskId()
+    const hotelLog = new TaskLog()
+    /** A message of the assistant to the hotel, in the hotel's log. */
+    const receive = async (seq: number, step: string) => {
+      const { request } = await signTaskRequest(a.assistant.actor, a.assistant.id, { audience: did('hotel'), nonce: 'n', messageId: `m-${seq}`, content: {}, taskId: task, seq, step })
+      hotelLog.record(request)
+    }
+    /** The assistant's request to co-sign the root of a tree with these leaves, one of which is said to be the hotel's. */
+    const cosignRequest = (records: string[], leaf: string): CosignRequest => {
+      const leaves = records.map((record) => leafHash(record))
+      const { index, size, path } = inclusionProof(leaves, records.indexOf(leaf))
+      return { type: 'cosign-request', taskId: task, root: merkleRoot(leaves), size, leaf, index, path }
+    }
+    const ask = async (request: CosignRequest) => {
+      const answer = await answerCosignRequest(a.hotel.actor, a.hotel.id, hotelLog, request)
+      return answer.type === 'cosign-refusal' ? answer.reason : answer.type
+    }
+    const decision = await signRecord(a.assistant.actor, a.assistant.id, { kind: 'entry', taskId: task, seq: 1, step: 'trust-decision', payloadHash: saltedHash({}, newSalt()) })
+
+    await receive(1, 'quote')
+    const early = await signSubtreeRoot(a.hotel.actor, a.hotel.id, hotelLog, task, did('assistant'))
+    assert.equal(await ask(cosignRequest([decision, early.record], early.record)), 'cosignature')
+
+    // The conversation goes on: the early root lacks the booking, although its proof is right.
+    await receive(2, 'booking')
+    assert.equal(await ask(cosignRequest([decision, early.record], early.record)), 'not the root of the whole conversation')
+    const whole = await signSubtreeRoot(a.hotel.actor, a.hotel.id, hotelLog, task, did('assistant'))
+    assert.equal(await ask(cosignRequest([decision, whole.record], whole.record)), 'cosignature')
+
+    // A root without the hotel's leaf: no proof leads to it.
+    const without = merkleRoot([leafHash(decision)])
+    assert.equal(await ask({ ...cosignRequest([decision, whole.record], whole.record), root: without }), REASON.proofInvalid)
+    assert.equal(await ask({ ...cosignRequest([decision], decision), leaf: whole.record }), REASON.proofInvalid)
+    // Nor does a leaf that is in the tree, but is not the hotel's.
+    assert.equal(await ask(cosignRequest([decision], decision)), 'not a subtree root of mine')
+    const tours = await signSubtreeRoot(a.tours.actor, a.tours.id, new TaskLog(), task, did('assistant'))
+    assert.equal(await ask(cosignRequest([decision, tours.record], tours.record)), 'not a subtree root of mine')
+    assert.equal(hotelLog.entries(task).filter((e) => e.claims.kind === 'cosignature').length, 2, 'it keeps the two roots it co-signed')
   })
 
   it('collects co-signatures until the deadline: one signed, one refused, one missing; then anchors the root once', async () => {
@@ -303,55 +345,5 @@ describe('the signed task log on a local chain', { timeout: 180_000 }, () => {
     // A task is anchored once.
     const again = await anchorTask(a.assistant.actor, a.assistant.id, location, { taskId, root: leafHash('another'), size: 1, outcomes: [] }).catch((e: unknown) => e)
     assert.equal(revertReason(again), 'AlreadyAnchored')
-  })
-
-  describe('evidence and rulings', () => {
-    const location = () => ({ chainId: setup!.network.chainId, address: setup!.taskAnchor })
-    const evidence = () =>
-      buildEvidence(a.assistant.actor, logs.assistant, { taskId, coordinator: did('assistant'), server: did('hotel'), leaf: leafHash(confirmationLeaf), anchor: location() })
-    /** The arbiter checks a bundle against the chain. */
-    const check = (bundle: unknown) => verifyEvidence(a.arbiter.actor, bundle, { anchor: location() })
-
-    it("builds the evidence of the hotel's confirmation, and the arbiter verifies it against the chain", async () => {
-      const bundle = await evidence()
-      const verified = await check(JSON.parse(JSON.stringify(bundle)))
-      assert.equal(verified.ok, true, JSON.stringify(verified.checks))
-      assert.equal(verified.reason, REASON.evidenceVerified)
-      assert.deepEqual(verified.checks.map((c) => c.check), [
-        'bundle',
-        'anchor',
-        'signer document',
-        'signed message',
-        'payload',
-        'subtree root',
-        'inclusion proof',
-        'co-signature',
-      ])
-      assert.equal(verified.claims?.iss, did('hotel'))
-      assert.deepEqual(verified.payload, confirmation)
-      assert.deepEqual(verified.revealed, {
-        payloads: 1,
-        hashes: bundle.proof.inner.path.length + bundle.proof.outer.path.length,
-        conversationLeaves: bundle.proof.inner.size,
-        taskLeaves: bundle.proof.outer.size,
-      })
-    })
-
-    it('refuses evidence that was tampered with, whatever part', async () => {
-      const bundle = await evidence()
-      const otherRoot = await signCosignature(a.hotel.actor, a.hotel.id, { taskId, root: leafHash('another root'), size: bundle.proof.outer.size })
-      const cases: Array<[string, unknown, string]> = [
-        ['a higher price', { ...bundle, payload: { ...confirmation, price: { amount: 520, currency: 'EUR' } } }, REASON.evidenceInvalid],
-        ['another salt', { ...bundle, salt: newSalt() }, REASON.evidenceInvalid],
-        ['another payload revealed', { ...bundle, quote: { offer: 'hotel-1' } }, REASON.evidenceInvalid],
-        ["another identity's anchor", { ...bundle, anchoredBy: did('hotel') }, REASON.notAnchored],
-        ['a forged document', { ...bundle, signerDocument: { ...bundle.signerDocument, verificationMethod: [] } }, REASON.evidenceInvalid],
-        ['a co-signature of another root', { ...bundle, cosignature: otherRoot }, REASON.cosignInvalid],
-        ['another subtree root', { ...bundle, proof: { ...bundle.proof, subtreeRoot: logs.assistant.subtreeRoot(taskId, did('tours'), did('assistant'))!.record } }, REASON.evidenceInvalid],
-        ['a shortened proof', { ...bundle, proof: { ...bundle.proof, outer: { ...bundle.proof.outer, path: bundle.proof.outer.path.slice(1) } } }, REASON.proofInvalid],
-        ['not a bundle', { type: 'note' }, REASON.evidenceInvalid],
-      ]
-      for (const [what, tampered, reason] of cases) assert.equal((await check(tampered)).reason, reason, what)
-    })
   })
 })

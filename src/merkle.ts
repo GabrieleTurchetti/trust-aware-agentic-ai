@@ -8,10 +8,16 @@
  *   n: MTH(D[n]) = node(MTH(D[0:k]), MTH(D[k:n])); the empty tree hashes to
  *   SHA-256 of nothing.
  *
- * The two prefixes keep a leaf from passing for an internal node. An
- * inclusion proof (audit path) holds one hash per level, at most
+ * The two prefixes keep a leaf from passing for an internal node. For the
+ * same reason the functions that check a proof take the leaf itself and hash
+ * it: they never take a hash from the caller, which could be the hash of an
+ * internal node.
+ *
+ * An inclusion proof (audit path) holds one hash per level, at most
  * ⌈log2 n⌉ hashes. Hashes are written `0x` + 64 hex digits, the form of a
  * Solidity `bytes32`, so a root can be anchored as it is (TaskAnchor.sol).
+ *
+ * This module is pure: it knows nothing of the chain, DIDs or the network.
  */
 import { createHash } from 'node:crypto'
 
@@ -101,17 +107,18 @@ export function inclusionProof(leaves: readonly MerkleHash[], index: number): In
 }
 
 /**
- * The root a proof leads to from a leaf hash (RFC 9162, 2.1.3.2), or
- * `undefined` when the proof cannot be right for a tree of its size: an
- * index out of range, or a path of the wrong length.
+ * The root a proof leads to from a leaf (RFC 9162, 2.1.3.2), or `undefined`
+ * when the proof cannot be right for a tree of its size: an index out of
+ * range, or a path of the wrong length. `leaf` is the leaf itself, e.g. a
+ * compact JWS, not its hash.
  */
-export function rootFromInclusionProof(leaf: MerkleHash, proof: InclusionProof): MerkleHash | undefined {
+export function rootFromInclusionProof(leaf: string | Uint8Array, proof: InclusionProof): MerkleHash | undefined {
   const { index, size, path } = proof
   if (!Number.isSafeInteger(index) || !Number.isSafeInteger(size) || index < 0 || index >= size) return undefined
-  if (!Array.isArray(path) || !isMerkleHash(leaf) || !path.every(isMerkleHash)) return undefined
+  if (!Array.isArray(path) || !path.every(isMerkleHash)) return undefined
   let fn = index
   let sn = size - 1
-  let r = toBuffer(leaf)
+  let r = toBuffer(leafHash(leaf))
   for (const p of path) {
     if (sn === 0) return undefined
     if (fn % 2 === 1 || fn === sn) {
@@ -131,7 +138,7 @@ export function rootFromInclusionProof(leaf: MerkleHash, proof: InclusionProof):
   return sn === 0 ? toHex(r) : undefined
 }
 
-/** Whether `proof` shows that `leaf` is in the tree whose root is `root`. */
-export function verifyInclusion(leaf: MerkleHash, proof: InclusionProof, root: MerkleHash): boolean {
+/** Whether `proof` shows that `leaf` (the leaf itself, not its hash) is in the tree whose root is `root`. */
+export function verifyInclusion(leaf: string | Uint8Array, proof: InclusionProof, root: MerkleHash): boolean {
   return rootFromInclusionProof(leaf, proof) === root
 }

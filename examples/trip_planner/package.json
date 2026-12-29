@@ -2,7 +2,7 @@
   "name": "trip-planner-example",
   "version": "0.1.0",
   "private": true,
-  "description": "Alice's trip to London, booked by A2A agents that verify each other with the SSI trust extension of trust-aware-agentic-ai: Web of Trust scores, delegation chains, a signed and anchored log, disputes and attacks",
+  "description": "Alice's trip to London, booked by A2A agents that verify each other with the SSI trust extension of trust-aware-agentic-ai: Web of Trust scores, delegation chains, a signed and anchored log, its audit, and attacks",
   "license": "Apache-2.0",
   "type": "module",
   "engines": {
@@ -15,8 +15,7 @@
     "trip:wallet": "tsx wallet/cli.ts",
     "trip:run": "npm run -s compile && tsx scenarios/run.ts",
     "trip:baseline": "npm run -s compile && tsx scenarios/baseline.ts",
-    "trip:dispute": "npm run -s compile && tsx scenarios/dispute.ts",
-    "trip:arbiter": "tsx arbiter/cli.ts",
+    "trip:audit": "tsx scenarios/audit.ts",
     "trip:attacks": "npm run -s compile && tsx scenarios/attacks.ts",
     "trip:eval": "npm run -s compile && tsx scenarios/eval.ts",
     "test": "npm run -s compile && node --import tsx --test --test-concurrency=1 \"tests/**/*.test.ts\"",

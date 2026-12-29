@@ -1,5 +1,5 @@
 /**
- * Starts and stops the eight agents, as processes of their own (the demo) or
+ * Starts and stops the seven agents, as processes of their own (the demo) or
  * in this process (the tests). Either way they talk to the AI Assistant only
  * over A2A (HTTP on localhost) and to the chain over JSON-RPC.
  */

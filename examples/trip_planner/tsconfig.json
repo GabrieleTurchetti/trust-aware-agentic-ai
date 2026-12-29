@@ -18,7 +18,6 @@
     "agents/**/*.ts",
     "assistant/**/*.ts",
     "wallet/**/*.ts",
-    "arbiter/**/*.ts",
     "scenarios/**/*.ts",
     "tests/**/*.ts"
   ]

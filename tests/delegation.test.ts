@@ -23,6 +23,7 @@ import {
   parseDelegation,
   randomTaskId,
   REASON,
+  resolveDidDocumentAt,
   setupLocalChain,
   signTaskRequest,
   SpendingLedger,
@@ -34,7 +35,7 @@ import {
   verifyMandate,
   verifyTaskRequest,
 } from 'trust-aware-agentic-ai'
-import { closeActors, createActors, tamperJwt, TEST_PORTS, type TestActor, tempDir } from './helpers.js'
+import { changeOwner, closeActors, createActors, tamperJwt, TEST_PORTS, type TestActor, tempDir } from './helpers.js'
 
 const eur = (amount: number) => ({ amount, currency: 'EUR' })
 const HOUR = 3600 * 1000
@@ -63,7 +64,7 @@ const HOTEL_BUDGET = { ...MANDATE, maxAmount: eur(450) }
 /** The reservation the assistant asks for: the hotel's offer, €390 for the two nights. */
 const RESERVATION = { ...HOTEL_BUDGET, maxAmount: eur(390) }
 
-const NAMES = ['alice', 'assistant', 'hotel', 'tours', 'mallory'] as const
+const NAMES = ['alice', 'bob', 'assistant', 'hotel', 'tours', 'mallory'] as const
 type Name = (typeof NAMES)[number]
 
 describe('delegation chains on a local chain', { timeout: 180_000 }, () => {
@@ -148,7 +149,7 @@ describe('delegation chains on a local chain', { timeout: 180_000 }, () => {
   before(async () => {
     setup = await setupLocalChain({ port: TEST_PORTS.delegation })
     a = await createActors(NAMES, data.dir, setup.network)
-    for (const name of ['alice', 'assistant'] as const) await fundAddress(setup.deployer, ethereumAddressOf(a[name].id))
+    for (const name of ['alice', 'bob', 'assistant'] as const) await fundAddress(setup.deployer, ethereumAddressOf(a[name].id))
     statusChecker = createStatusChecker({ provider: a.hotel.actor.provider, chainId: setup.network.chainId })
     d0 = await mandate()
     d1 = await hotelDelegation(d0)
@@ -441,71 +442,67 @@ describe('delegation chains on a local chain', { timeout: 180_000 }, () => {
     assert.match(String(notADelegation.details?.message), /without a principal/)
   })
 
-  describe('terms, and the arbiter of disputes', () => {
-    const BOARD = { did: 'did:ethr:development:0x1111111111111111111111111111111111111111', name: 'Consumer Arbitration Board' }
-    const PANEL = { did: 'did:ethr:development:0x2222222222222222222222222222222222222222', name: 'Travel Disputes Panel' }
-    let listed: string[]
-
-    before(async () => {
-      const root = await mandate({ terms: { arbiters: [BOARD, PANEL], mandateId: 'trip-1' } })
-      listed = jwts(root, await hotelDelegation(root, { terms: { arbiter: PANEL.did } }))
-    })
-
-    it('signs the terms with the rest of a delegation, and reads them back', () => {
-      const [root, leaf] = listed.map((jwt) => parseDelegation(jwt))
-      assert.ok(root?.ok && leaf?.ok)
-      assert.deepEqual(root.delegation.terms, { arbiters: [BOARD, PANEL], mandateId: 'trip-1' })
-      assert.deepEqual(leaf.delegation.terms, { arbiter: PANEL.did })
+  describe('terms', () => {
+    it('are signed with the rest of a delegation, and read back', async () => {
+      const terms = { mandateId: 'trip-1', required: true }
+      const parsed = parseDelegation(credentialJwt(await mandate({ terms })))
+      assert.ok(parsed.ok)
+      assert.deepEqual(parsed.delegation.terms, terms)
       const plain = parseDelegation(chain[0]!)
       assert.ok(plain.ok)
       assert.equal(plain.delegation.terms, undefined, 'no terms, none read')
     })
 
-    it('refuses terms that are not an object, when issuing and when reading', async () => {
-      await assert.rejects(mandate({ terms: ['arbiters'] as unknown as Record<string, unknown> }), /terms must be an object/)
-      const forged = credentialJwt(await forge('alice', { id: did('assistant'), onBehalfOf: did('alice'), actions: ACTIONS, constraints: MANDATE, terms: 'arbiter: Mallory' }))
+    it('must be an object, when issuing and when reading', async () => {
+      await assert.rejects(mandate({ terms: ['required'] as unknown as Record<string, unknown> }), /terms must be an object/)
+      const forged = credentialJwt(await forge('alice', { id: did('assistant'), onBehalfOf: did('alice'), actions: ACTIONS, constraints: MANDATE, terms: 'required: true' }))
       assert.deepEqual(parseDelegation(forged), { ok: false, reason: 'invalid terms' })
     })
+  })
 
-    it('accepts a chain whose last delegation names an arbiter that the root lists and the agent accepts', async () => {
-      const result = await verify(listed, request(listed), { acceptedArbiters: [BOARD.did, PANEL.did] })
-      assert.equal(result.ok, true, result.reason)
-      assert.equal(result.arbiter, PANEL.did)
-      assert.equal(result.details?.arbiter, PANEL.did)
-      const unchecked = await verify(listed, request(listed))
-      assert.equal(unchecked.ok, true)
-      assert.equal(unchecked.arbiter, undefined, 'without accepted arbiters, the agent checks no arbiter')
-    })
-
-    it('refuses a chain without an arbiter, with one the root does not list, or with one the agent does not accept', async () => {
-      const refused = async (links: string[], accepted: string[], message: RegExp) => {
-        const result = await verify(links, request(links), { acceptedArbiters: accepted })
-        assert.equal(result.reason, REASON.arbiterRefused)
-        assert.match(String(result.details?.message), message)
-      }
-      await refused(chain, [BOARD.did], /names no arbiter/)
-      await refused(listed, [BOARD.did], /not an arbiter this agent accepts/)
-      await refused(listed, [], /not an arbiter this agent accepts/)
-      const root = await mandate({ terms: { arbiters: [BOARD] } })
-      const elsewhere = jwts(root, await hotelDelegation(root, { terms: { arbiter: PANEL.did } }))
-      await refused(elsewhere, [BOARD.did, PANEL.did], /does not list .* among its arbiters/)
-      const bare = await mandate()
-      const unlisted = jwts(bare, await hotelDelegation(bare, { terms: { arbiter: BOARD.did } }))
-      await refused(unlisted, [BOARD.did], /root lists no arbiters/)
-    })
-
-    it('reserves nothing for a chain whose arbiter the agent refuses', async () => {
-      const ledger = new SpendingLedger()
-      const refused = await authorizeDelegatedRequest(a.hotel.actor, listed, request(listed), {
-        schemas: HOTEL_SCHEMAS,
-        statusChecker,
-        maxDepth: 2,
-        ledger,
-        acceptedArbiters: [BOARD.did],
+  describe('a past request, as an audit checks it', () => {
+    /** A chain from Bob, whose key is not used by the other tests. */
+    const bobsChain = async () => {
+      const root = await issueDelegation(a.bob.actor, {
+        issuer: did('bob'),
+        subject: did('assistant'),
+        onBehalfOf: did('bob'),
+        actions: ACTIONS,
+        constraints: MANDATE,
       })
-      assert.equal(refused.reason, REASON.arbiterRefused)
-      assert.equal(refused.reservation, undefined)
-      assert.deepEqual(ledger.status({ delegation: jwtHash(listed[1]!), limit: eur(450) }).reserved, eur(0))
+      return jwts(root, await hotelDelegation(root, { onBehalfOf: did('bob') }))
+    }
+
+    it('checks the signatures with the documents it is given, such as those at a past block', async () => {
+      const links = await bobsChain()
+      const before = await a.hotel.actor.provider.getBlockNumber()
+      await changeOwner(a.bob.actor, a.bob.id, ethereumAddressOf(a.mallory.id))
+      const after = await a.hotel.actor.provider.getBlockNumber()
+      const at = (block: number) => ({ documentOf: (issuer: string) => resolveDidDocumentAt(a.hotel.actor, issuer, block) })
+
+      const now = await verify(links, request(links))
+      assert.equal(now.reason, REASON.delegationSignature, "Bob's current document no longer lists the key")
+      const then = await verify(links, request(links), at(before))
+      assert.equal(then.ok, true, JSON.stringify(then.details))
+      const later = await verify(links, request(links), at(after))
+      assert.equal(later.reason, REASON.delegationSignature)
+      assert.equal(later.details?.link, 0)
+      assert.equal((await verifyMandate(a.assistant.actor, links[0], { delegate: did('assistant'), ...at(before) })).ok, true)
+      assert.equal((await verifyMandate(a.assistant.actor, links[0], { delegate: did('assistant'), ...at(after) })).reason, REASON.delegationSignature)
+
+      const unknown = await verify(links, request(links), { documentOf: () => Promise.reject(new Error('no such document')) })
+      assert.equal(unknown.reason, REASON.resolution)
+      assert.equal(unknown.details?.message, 'no such document')
+    })
+
+    it('leaves revocation out only when asked to, and checks the validity at the time it is given', async () => {
+      const root = await mandate()
+      const last = await hotelDelegation(root)
+      const links = jwts(root, last)
+      await statusList('assistant').revoke(Number(last.credentialStatus!.statusListIndex))
+      assert.equal((await verify(links, request(links))).reason, REASON.delegationRevoked)
+      assert.equal((await verify(links, request(links), { statusChecker: false })).ok, true)
+      assert.equal((await verify(links, request(links), { statusChecker: false, now: Date.now() + 2 * HOUR })).reason, REASON.delegationExpired)
     })
   })
 

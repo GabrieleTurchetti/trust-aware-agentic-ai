@@ -18,11 +18,7 @@ import type { Actor } from './actor.js'
 export const SKILL_CREDENTIAL_TYPE = 'SkillCredential'
 export const CREDENTIALS_CONTEXT = 'https://www.w3.org/2018/credentials/v1'
 
-/**
- * How long a `SkillCredential` is valid by default: 365 days. A ruling counts
- * against an agent for as long (`RULING_WINDOW_MS` in rulings.ts is this same
- * constant), so an agent cannot outlast a ruling on the credential it holds.
- */
+/** How long a `SkillCredential` is valid by default: 365 days. */
 export const SKILL_CREDENTIAL_VALIDITY_MS = 365 * 24 * 3600 * 1000
 
 export interface SkillCredentialInput {

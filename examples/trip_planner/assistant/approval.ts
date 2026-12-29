@@ -7,13 +7,12 @@
  * addressed to it, valid, not revoked) and checks that it is the approval it
  * asked for: signed by the principal of the mandate, with the status entry
  * of the mandate (revoking the mandate revokes it); its terms name the
- * root of the part (`narrows`), the mandate, the part, whether the trip
- * needs it, and the arbiters of the root; its actions are the root's; its
- * constraints are the root's narrowed to the booking (the price as
- * `maxAmount`, the offer's days, the offer and the agent); and it narrows
- * the root under the schema the agent publishes in its signed Agent Card.
- * Nothing else is accepted. The booking then goes ahead under the approval,
- * once.
+ * root of the part (`narrows`), the mandate, the part and whether the trip
+ * needs it; its actions are the root's; its constraints are the root's
+ * narrowed to the booking (the price as `maxAmount`, the offer's days, the
+ * offer and the agent); and it narrows the root under the schema the agent
+ * publishes in its signed Agent Card. Nothing else is accepted. The booking
+ * then goes ahead under the approval, once.
  */
 import { isDeepStrictEqual } from 'node:util'
 import { type ActionSchemas, type Delegation, delegationNarrowingErrors, type StatusChecker, verifyMandate } from 'trust-aware-agentic-ai'
@@ -57,8 +56,8 @@ export async function verifyApprovals(
     if (!isDeepStrictEqual(approval.credential.credentialStatus, root.credential.credentialStatus)) {
       return fail(`${where}: its status entry is not the mandate's, so revoking the mandate would not revoke it`)
     }
-    const terms: ApprovalTerms = { narrows: root.hash, mandateId: mandate.id ?? '', component: booking.component, required: part.required, arbiters: part.arbiters }
-    if (!isDeepStrictEqual(approval.terms, terms)) return fail(`${where}: its terms (the root it narrows, the mandate, the part, the arbiters) are not those of the plan`)
+    const terms: ApprovalTerms = { narrows: root.hash, mandateId: mandate.id ?? '', component: booking.component, required: part.required }
+    if (!isDeepStrictEqual(approval.terms, terms)) return fail(`${where}: its terms (the root it narrows, the mandate, the part) are not those of the plan`)
     if (!isDeepStrictEqual(approval.actions, root.actions)) return fail(`${where}: actions ${approval.actions.join(', ')}, not those of the root`)
     if (!isDeepStrictEqual(approval.constraints, approvalConstraints(root.constraints, booking))) return fail(`${where}: its constraints are not the booking of the plan`)
     const action = SERVICE_ACTION[booking.component]

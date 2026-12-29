@@ -1,22 +1,10 @@
 /**
- * The Web of Trust without a chain: paths, scores, and what rulings do to an
- * agent's score against the bars (risk.test.ts). The graph is the one of the
- * trip planner.
+ * The Web of Trust without a chain: paths and scores. The graph is the one of
+ * the trip planner.
  */
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import {
-  agentScoreAfterRulings,
-  BARS,
-  combinePathScores,
-  describeTrustPath,
-  independentTrustPaths,
-  RULING_WINDOW_MS,
-  rulingFactor,
-  SKILL_CREDENTIAL_VALIDITY_MS,
-  type TrustEdge,
-  W_AGENT,
-} from 'trust-aware-agentic-ai'
+import { combinePathScores, describeTrustPath, independentTrustPaths, type TrustEdge } from 'trust-aware-agentic-ai'
 
 const HOTEL = 'hotel-booking'
 const TOUR = 'tour-booking'
@@ -138,37 +126,5 @@ describe('independent paths', () => {
     assert.equal(describeTrustPath(best!), 'NTA → Guides Association → Tourism Board (0.9 × 0.8 = 0.72)')
     assert.equal(describeTrustPath({ issuers: ['NTA'], weights: [], score: 1 }), 'NTA (anchor)')
     assert.equal(describeTrustPath({ issuers: ['NTA', 'X'], weights: [0.6], score: 0.6 }, (d) => d.toLowerCase()), 'nta → x (0.6)')
-  })
-})
-
-describe('rulings in the agent score', () => {
-  it('weigh 0.5: one ruling by a fully trusted arbiter halves the score', () => {
-    assert.equal(W_AGENT, 0.5)
-    assert.deepEqual([1, 0.6, 0].map(rulingFactor), [0.5, 0.7, 1])
-    assert.throws(() => rulingFactor(1.2), /between 0 and 1/)
-    assert.throws(() => rulingFactor(Number.NaN), /between 0 and 1/)
-  })
-
-  it('apply once, to the positive score: 0.90 → 0.45 (t = 1), 0.63 (t = 0.6), 0.225 (two rulings), unchanged (t = 0)', () => {
-    assert.equal(agentScoreAfterRulings(0.9, []), 0.9)
-    assert.equal(agentScoreAfterRulings(0.9, [1]), 0.45)
-    assert.equal(agentScoreAfterRulings(0.9, [0.6]), 0.63)
-    assert.equal(agentScoreAfterRulings(0.9, [1, 1]), 0.225)
-    assert.equal(agentScoreAfterRulings(0.9, [0]), 0.9)
-    assert.equal(agentScoreAfterRulings(0, [1]), 0)
-    assert.throws(() => agentScoreAfterRulings(0.9, [-0.1]), /between 0 and 1/)
-  })
-
-  it('keep even an agent certified by an anchor out of every booking after one ruling: 1 − W_AGENT < BARS.low', () => {
-    assert.ok(1 - W_AGENT < BARS.low, `${1 - W_AGENT} < ${BARS.low}`)
-    const anchored = agentScoreAfterRulings(1, [1])
-    assert.ok(anchored < BARS.low && anchored >= BARS.quote, 'it may still quote')
-    assert.ok(agentScoreAfterRulings(1, [1, 1]) < BARS.quote, 'two rulings keep it out of quotes too')
-    assert.ok(agentScoreAfterRulings(0.9, [1]) < BARS.quote, "the trip planner's hotel, 0.45, gives no quote either")
-  })
-
-  it('count for 365 days, the validity of a skill credential: one constant', () => {
-    assert.equal(RULING_WINDOW_MS, SKILL_CREDENTIAL_VALIDITY_MS)
-    assert.equal(RULING_WINDOW_MS, 365 * 24 * 3600 * 1000)
   })
 })

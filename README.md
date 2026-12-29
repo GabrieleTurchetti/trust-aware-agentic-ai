@@ -2,6 +2,15 @@
 
 ## At a glance
 
+The architecture adds four layers to A2A:
+
+| Layer | The question it answers | How |
+|---|---|---|
+| **Authentication** (SSI) | Who is this agent, and who certified what about it? | DIDs, signed Agent Cards and Verifiable Credentials |
+| **Trust in issuers** (Web of Trust) | Is whoever certified it trusted enough for this action? | Scores that each verifier computes from its own trust anchors |
+| **Authorization** (delegations) | For whom does it act, and within which limits? | Chains of delegation credentials, each link narrower than the one before it |
+| **Audit** (the signed, anchored log) | What did each agent say, and can anyone check it? | Signed messages under one co-signed Merkle root per task, anchored on-chain |
+
 - Every agent and every issuer has a DID registered on a blockchain, which acts as the Verifiable Data Registry (VDR).
 - Agents are discovered by skill through an off-chain search index. The index is untrusted, so every result is re-verified on-chain.
 - Agents prove claims about themselves (affiliation, certifications, authorizations) with Verifiable Credentials. They present them as a Verifiable Presentation signed over a nonce chosen by the client.
@@ -9,7 +18,7 @@
 - Verification goes both ways. The caller verifies the callee's capabilities, and the callee verifies the caller's delegation chain back to the user.
 - Every exchange is signed and acknowledged. Logs stay off-chain with each agent. Only a co-signed Merkle root per task is anchored on-chain.
 - A rule, not a language model, decides how risky each booking is and how much trust it needs. The user approves a plan before any high-risk booking is made.
-- Disputes are settled by arbiters from that evidence alone. Their rulings are recorded on-chain and lower the agent's score for every verifier that trusts the arbiter.
+- Anyone can audit a booking afterwards. A verifier checks its evidence against the chain and reports what holds and what does not. It does not judge, and it publishes nothing.
 
 ## Repository
 
@@ -17,11 +26,12 @@ The main library is written in TypeScript. It is the npm package `trust-aware-ag
 
 | Path | Content |
 |---|---|
-| [`src/`](src/) | The library: DIDs, Verifiable Credentials and Presentations, revocation, verification, signed Agent Cards, discovery, the Web of Trust, the levels of risk and their bars, delegation chains, the signed task log, co-signing, anchoring, dispute evidence, rulings and the trust in arbiters; [`src/adk/`](src/adk/) serves and calls ADK agents over A2A with the extension |
-| [`contracts/`](contracts/) | `StatusList.sol`, the on-chain revocation lists; `TaskAnchor.sol`, the anchors of task roots; `RulingRegistry.sol`, the records of arbiters' rulings |
+| [`src/`](src/) | The library: DIDs, Verifiable Credentials and Presentations, revocation, verification, signed Agent Cards, discovery, the Web of Trust, the levels of risk and their bars, delegation chains, the signed task log, co-signing, anchoring, and the evidence for an audit; [`src/adk/`](src/adk/) serves and calls ADK agents over A2A with the extension |
+| [`contracts/`](contracts/) | `StatusList.sol`, the on-chain revocation lists; `TaskAnchor.sol`, the anchors of task roots |
+| [`scripts/`](scripts/) | `verify-evidence.ts`, the auditor's command |
 | [`tests/`](tests/) | Unit tests of the library |
 | [`spec/ssi-trust/v1/`](spec/ssi-trust/v1/SPEC.md) | The specification of the A2A extension |
-| [`examples/trip_planner/`](examples/trip_planner/) | The complete example: Alice's trip, booked by A2A agents that verify each other, with delegations, a signed and anchored log, a dispute, attacks and an evaluation |
+| [`examples/trip_planner/`](examples/trip_planner/) | The complete example: Alice's trip, booked by A2A agents that verify each other, with delegations, a signed and anchored log, its audit, attacks and an evaluation |
 
 ### Quick start
 
@@ -40,9 +50,10 @@ npm install
 npm run trip:chain              # in a terminal of its own: the local chain
 npm run trip:setup              # identities, credentials, endorsements
 npm run trip:run -- --yes       # Alice's trip, with the trust layer
+npm run trip:audit              # a third party verifies the evidence of the hotel booking
 ```
 
-[Its README](examples/trip_planner/README.md) describes the scenario and the other commands: the baseline without the trust layer, the dispute, the attacks and the evaluation report.
+[Its README](examples/trip_planner/README.md) describes the scenario and the other commands: the baseline without the trust layer, the attacks and the evaluation report.
 
 ---
 
@@ -59,10 +70,10 @@ In an open ecosystem, agents from different organizations must discover each oth
 | **Verifiable Credential (VC)** | Signed claim by an issuer about an agent, e.g. "belongs to org X", "certified for Y", "authorized to do Z". |
 | **Verifiable Presentation (VP)** | Package of VCs presented by the agent and signed with its own key, which proves possession. |
 | **Delegation credential** | Signed by a delegator for a delegate's DID, on behalf of a user. Each link of a chain narrows the actions and constraints of the link before it. |
-| **Blockchain (VDR)** | Public, tamper-evident registry of DIDs, issuer keys and revocation status. It also stores anchored audit roots and the records of arbiters' rulings. |
-| **Ruling credential** | Signed by an arbiter after a dispute: which agent was at fault, for which skill, under which rule. Its record on-chain is what makes it count. |
+| **Blockchain (VDR)** | Public, tamper-evident registry of DIDs, issuer keys and revocation status. It also stores the anchored task roots. |
 | **Web of Trust (WoT)** | Per-verifier model that decides whether to trust an issuer it does not directly know, using endorsements and trust propagation. |
 | **Merkle anchoring** | Off-chain signed logs, with only the Merkle root written on-chain per task. |
+| **Evidence bundle** | One signed answer of an agent, with its proof to the anchored root and the delegations behind it. Anyone can verify it against the chain. |
 
 ## Roles
 
@@ -74,7 +85,7 @@ In an open ecosystem, agents from different organizations must discover each oth
 | **Issuer** | Agent operator, organization, certification body, auditor | Issues VCs about agents and may endorse other issuers |
 | **Trust anchors** | Issuers that a given verifier trusts directly | Starting points for Web of Trust evaluation, set by local policy |
 | **Search index** | Off-chain service, rebuildable from the chain | Capability search over registered agents |
-| **Arbiter** | An identity with an arbitration credential | Settles disputes from the evidence alone, under a deterministic rule. Issues a ruling credential and publishes its record on-chain |
+| **Auditor** | Anyone | Verifies the evidence of a booking against the chain, with no key and no account. Reports what holds; judges nobody and publishes nothing |
 
 Every agent plays several SSI roles: holder of its own credentials, verifier of the agents it calls, and potentially issuer of task-completion attestations.
 
@@ -92,8 +103,7 @@ Every agent plays several SSI roles: holder of its own credentials, verifier of 
 | Skill search index | Off-chain, untrusted | Blockchains are poor at queries |
 | Task logs | Off-chain, each agent stores its own segment | Cost, latency, privacy, GDPR |
 | Task Merkle roots | On-chain | Trusted timestamp, ordering, tamper evidence |
-| Ruling records: the agent, its issuer, the skill, a salted commitment to the task, the verdict and the hash of the ruling credential | On-chain | A ruling counts only through its record. Nothing about the user is written. |
-| Ruling credentials and dispute evidence | Off-chain, with the parties | The record references the credential by hash; the credential references the evidence by hash |
+| Evidence bundles | Off-chain, with whoever is given one | They reveal one answer and what authorized it; the rest of the task appears only as hashes |
 
 Agent DIDs are public by design. Human holders should avoid public DIDs because they make users correlatable across verifiers. Agents, like issuers, *want* to be discoverable, so this privacy concern does not apply to them.
 
@@ -127,6 +137,7 @@ sequenceDiagram
     A-->>C: Signed result + signed subtree root
     Note over C,B: Participants co-sign the final task root
     C->>L: Anchor task Merkle root
+    Note over C,L: Later, anyone can verify the evidence of an answer
     C-->>A: (optional) Task-completion credential
 ```
 
@@ -167,7 +178,7 @@ sequenceDiagram
 - Each verifier has its own trust anchors, the issuers it trusts directly.
 - Unknown issuers are evaluated through endorsements, which are credentials in which one issuer vouches for another.
 - A path from an anchor is worth the product of the endorsement weights along it, and is at most three hops long. Independent paths, which share no intermediate issuer, combine as 1 − Π(1 − p): two weak paths are worth more than either alone.
-- The agent's score is its issuer's score times Π(1 − 0.5·t), over the rulings that found the agent at fault for the skill in the last 365 days (Step 8). t ∈ [0, 1] is the verifier's trust in the ruling's arbiter. Rulings never lower the issuer's score, nor the scores of its other agents.
+- The agent's score is the score, for the skill, of the issuer of its credential.
 - The score must reach the bar of the action's level of risk. A rule computes the level from the facts of the booking:
   - the cap: 0 points up to €100, 1 up to €500, 2 above;
   - +1 if the booking may be non-refundable;
@@ -185,7 +196,6 @@ sequenceDiagram
 - Each link is signed by the delegator and names the delegatee's DID. A link can only narrow rights (allowed actions, resources, expiry, budget), never widen them. This is attenuation, as in UCAN-style capability chains.
 - Each agent publishes, in its signed Agent Card, the rule that narrows each constraint of its actions (`subset`, `equal`, `within`, `max`, `min`). Delegations carry only values, so a delegator cannot relabel a rule to widen it.
 - The callee verifies the entire chain back to the user before executing.
-- The user's root lists the arbiters she accepts for disputes, and each agent's card lists the arbiters it accepts. The delegation to an agent names the first arbiter of the user's list that the agent accepts. The agent refuses a chain whose arbiter is not on both lists.
 - When a booking is high risk, or its agent qualifies only because the user lowered its level, the coordinator asks the user to approve the plan. Her wallet computes the levels itself and shows the plan from a fixed template. It then signs one approval (D0′) per booking: a root that narrows the root of the part to that offer, that agent and that price. The agent books once per approval.
 - Budgets are cumulative. Before acting, the callee reserves the amount under every budget of the chain, so two concurrent requests cannot both spend the same money.
 
@@ -200,16 +210,25 @@ sequenceDiagram
 - Each agent keeps its own log segment locally.
 - When a conversation ends, the agent returns the signed root of its subtree, which covers its own exchanges and the roots of its sub-delegations. The caller checks it against its own copy.
 - The coordinator composes the final task root. All participants co-sign it before a deadline: a missing or refusing signer is recorded, but cannot block the anchor. Only that root is anchored on-chain.
+- Before it co-signs, each agent checks the proof that its own entries are in the tree. It refuses a root that leaves out any message of its conversation.
 - Anchoring is triggered by any terminal state (completed, failed, canceled, rejected). Long-running tasks, e.g. those waiting for human input, also get timeout-based checkpoints.
 
-### Step 8: Feedback into the Web of Trust
+### Step 8: Audit
+
+- Anyone can check what an agent answered in a task, without trusting the coordinator, the agent or whoever hands over the evidence.
+- The coordinator builds an evidence bundle from its log:
+  - the agent's signed answer with its payload, and the request it answers;
+  - the agent's DID document as it was at the anchor's block;
+  - the inclusion proof to the anchored root, and the agent's co-signature of that root;
+  - the delegations behind the request, and the agent's signed card with the rules they are checked under.
+- The verifier reads the root from the chain. It checks every signature against the signer's DID document at the anchor's block, the inclusion proof, and the delegation chain from its root to the agent. For an approved booking, it also checks that the approval (D0′) narrows the root it names (D0).
+- It reports every check, passed or failed. It does not judge who is right, and it publishes nothing.
+- It is a function, `verifyEvidence`, and a command: `npm run -s verify-evidence -- <bundle.json> --rpc <url> --anchor <TaskAnchor address>`.
+
+### Step 9: Feedback into the Web of Trust
 
 - After anchoring, the coordinator may issue a task-completion credential to the agent, such as "agent X completed task Y correctly". It references the anchoring transaction.
 - The agent can present this credential in future interactions, and verifiers can use it as evidence in trust evaluation.
-- Disputes work the other way. A party proves one signed message of the task to an arbiter: the message with its payload, the signer's DID document as it was at the anchor's block, the inclusion proof to the anchored root, and the signer's co-signature of that root. Nothing else about the task is revealed.
-- The arbiter applies a deterministic rule. Under `overcharge-v1`, for example, the agent is at fault if it billed more than the price the user approved and the agent confirmed.
-- The arbiter issues a `RulingCredential` to the parties and publishes its record in the `RulingRegistry`: the agent, its issuer, the skill, a salted commitment to the task, the verdict and the hash of the credential. Only the arbiter identity's owner can publish or revoke the record.
-- A ruling counts only through its record, while the record is not revoked. Each verifier weighs it by its own trust in the arbiter. That trust is the score, in the verifier's Web of Trust, of the issuer of the arbitration credential the arbiter lists in its DID document.
 
 ## Audit log structure
 
@@ -277,10 +296,9 @@ flowchart TB
 - **Key rotation.** The chain preserves the full DID document history, so logs signed with old keys remain verifiable.
 - **The model reads the context, the rule decides.**
   - A language model may extract facts from the user's words, such as the cap of each booking, and choose among the offers the code allows.
-  - Deterministic code computes the levels, the bars, the scores and every security decision: identity, credentials, trust, delegations, arbiters, approvals, signatures and budgets.
+  - Deterministic code computes the levels, the bars, the scores and every security decision: identity, credentials, trust, delegations, approvals, signatures and budgets.
   - Nothing that can loosen security comes from natural language. A restriction may, after the user confirms it.
-- **Arbiters are scored like issuers.** Any identity can publish rulings. How much a ruling counts depends on each verifier's trust in its arbiter, computed from the verifier's own anchors.
-- **Rulings count against agents, not issuers.** An issuer answers for its agents through its endorsers, who can read the registry and withdraw their endorsements.
+- **The audit proves, it does not judge.** It shows what an agent signed and under which authorization. What follows is up to the agent's issuer, which can revoke its credential, and to that issuer's endorsers.
 
 ## Threats and mitigations
 
@@ -295,11 +313,10 @@ flowchart TB
 | Malicious or censoring search index | Index treated as untrusted, every result re-verified on-chain, multiple indexes |
 | Privilege escalation along the delegation chain | Attenuated delegation credentials, full-chain verification by the callee |
 | Replayed task request | Single-use nonces of the callee, bound to the caller's DID |
-| Prompt injection into the coordinator's model | The model only reads and proposes. The mandate, the caps, the levels and bars, the arbiters, the plan approval and the accepted agents are enforced by code. |
+| Prompt injection into the coordinator's model | The model only reads and proposes. The mandate, the caps, the levels and bars, the plan approval and the accepted agents are enforced by code. |
 | Plan changed after the user approved it | Each approval pins the offer, the agent and the price of one booking; the agent books once per approval |
-| Agent that charges more than it confirmed | Its signed confirmation and bill go to an arbiter; the ruling's on-chain record lowers its score for every verifier that trusts the arbiter |
-| Rogue or unknown arbiter | Each verifier weighs a ruling by its own trust in the arbiter. A ruling counts only through its record. An agent accepts only an arbiter that both the user's root and its own card list. |
-| Log tampering or omission | Signed messages, counterparty receipts, co-signed anchored Merkle root |
+| Agent that does not keep what it confirmed | Its signed confirmation can be proven to anyone. No score changes by itself: see [Limitations](#limitations) |
+| Log tampering or omission | Signed messages, counterparty receipts, co-signed anchored Merkle root. An agent co-signs only a root that holds its whole conversation |
 | An agent denying what it signed | Evidence checked against the anchored root, with the signer's keys as they were at the anchor's block |
 | Agent key compromise | Key rotation via DID document update, with history preserved on-chain |
 
@@ -314,42 +331,65 @@ The library implements the steps above as follows. [`spec/ssi-trust/v1/SPEC.md`]
 | 1. Registration | [`identity.ts`](src/identity.ts), [`chain.ts`](src/chain.ts), [`StatusList.sol`](contracts/StatusList.sol) | `did:ethr` with the ERC-1056 registry on a local Hardhat chain; status lists keyed by the issuer's identity, so they survive a key rotation |
 | 2. Discovery | [`discovery.ts`](src/discovery.ts) | An index of DIDs built from the registry's events; matching by skill id, not semantic |
 | 3. Authentication | [`cards.ts`](src/cards.ts), [`challenge.ts`](src/challenge.ts) | Signed Agent Cards bound to their DID both ways; challenge with a VP; requests signed over nonces of the agent |
-| 4. Trust evaluation | [`verification.ts`](src/verification.ts), [`endorsements.ts`](src/endorsements.ts), [`trust.ts`](src/trust.ts), [`risk.ts`](src/risk.ts) | Scores with their paths; the levels of risk from the facts of a booking and their bars; rulings weighed by the trust in their arbiter; caps on the walk |
-| 5. Authorization | [`constraints.ts`](src/constraints.ts), [`delegation.ts`](src/delegation.ts), [`arbiters.ts`](src/arbiters.ts) | Chains of delegation credentials narrowed under the callee's published rules; signed terms, among them the arbiters of the root and the arbiter of each engagement; cumulative budgets with atomic reservations. The example adds the user's approval of a plan (D0′) |
+| 4. Trust evaluation | [`verification.ts`](src/verification.ts), [`endorsements.ts`](src/endorsements.ts), [`trust.ts`](src/trust.ts), [`risk.ts`](src/risk.ts) | Scores with their paths; the levels of risk from the facts of a booking and their bars; caps on the walk |
+| 5. Authorization | [`constraints.ts`](src/constraints.ts), [`delegation.ts`](src/delegation.ts) | Chains of delegation credentials narrowed under the callee's published rules; signed terms for what is not a limit; cumulative budgets with atomic reservations. The example adds the user's approval of a plan (D0′) |
 | 6. Recursive delegation | [`delegation.ts`](src/delegation.ts) | Chains of any length up to the callee's limit; the example's chains have two links (User → Coordinator → Agent) |
 | 7. Signed exchanges and anchoring | [`merkle.ts`](src/merkle.ts), [`tasklog.ts`](src/tasklog.ts), [`cosign.ts`](src/cosign.ts), [`anchor.ts`](src/anchor.ts), [`TaskAnchor.sol`](contracts/TaskAnchor.sol), [`adk/`](src/adk/) | Signed leaves and receipts, conversation trees nested in the task tree, co-signing with a deadline, the anchor at the end of the task. Deeper nesting for sub-delegations, anchoring at every terminal state, checkpoints and batch roots are future work |
-| 8. Feedback | [`evidence.ts`](src/evidence.ts), [`rulings.ts`](src/rulings.ts), [`arbiters.ts`](src/arbiters.ts), [`RulingRegistry.sol`](contracts/RulingRegistry.sol) | Dispute evidence; the `RulingCredential` and its record on-chain; the trust in arbiters, from the arbitration credential at the `CredentialList` service of their DID document. Task-completion credentials are future work |
+| 8. Audit | [`evidence.ts`](src/evidence.ts), [`verify-evidence.ts`](scripts/verify-evidence.ts) | Evidence bundles built from the log; their verification against the chain, as a function and as a command |
+| 9. Feedback | | Task-completion credentials are future work |
 
-### Limitations and future work
+## Limitations
 
+- **A misbehaving agent stays trusted** until its issuer revokes its credential, or until an endorser revokes its endorsement of that issuer. There are no rulings: an audit proves what the agent signed, but it changes no score.
 - **A root that pins no agent.** The user signs one root delegation per part of the task, for example the hotel, with its cap but without naming an agent or an offer. A coordinator could therefore engage several agents under the same root, for example two hotels. Each agent reserves the amount under the root's budget in its own ledger and cannot see what the others reserved.
   - The assistant's code prevents this: one plan per task, one offer per part, carried out once.
   - The log proves it afterwards: every D1 is a leaf of the anchored task log, so the log shows which agents were engaged under each root.
   - The user's approval of a plan (D0′) makes the agents enforce it too, for the plans she approves: it pins the agent, the offer and the price, booked once. A plan that needs no approval books under the roots themselves, and the cap still bounds what any single agent spends.
-- **An anomaly rule** that would raise the level of a booking from the history of the task, for example a sudden change of agent or price, is future work. Today the level depends only on the facts the user confirmed.
 - **A cancellation does not restore a budget.** An agent's ledger keeps what was spent under a delegation even after a refund.
+- **An audit does not check revocation.** It checks the delegations as they stood when the request was signed, but a status bit tells only its present state. The `StatusChanged` events of the StatusList contract tell when a bit was set.
+
+## Future work
+
+**Disputes.** Today the evidence can prove that an agent did not keep what it signed, and nothing follows from it on its own. The planned design:
+
+- **Arbiter.** Agreed before the task, and named in the user's mandate and in the agent's card.
+- **Registry.** An on-chain registry of rulings, published by the arbiter. Nothing personal goes on-chain: only a commitment to the task, H(taskId ‖ salt).
+- **Penalty.**
+  - It applies to the agent only, weighted by the verifier's trust t in the arbiter: score × Π(1 − w·t).
+  - w = 0.5, so that one ruling from a fully trusted arbiter takes any agent below the lowest booking bar.
+  - Rulings count for as long as a credential is valid.
+- **No automatic penalty for the issuer.** A count of rulings punishes large issuers, and a rate can be inflated with dummy agents.
+- **Preliminary implementation.** At the tag `disputes-prototype`.
+
+**An anomaly rule** would raise the level of a booking from the history of the task, for example after a sudden change of agent or price. Today the level depends only on the facts the user confirmed.
 
 ## Breaking changes
 
 This version changes the public API of the library:
 
+- **Disputes, arbiters and rulings are removed.** They are [future work](#future-work), and nothing replaces them.
+  - The modules `arbiters.ts` and `rulings.ts` are gone with everything they exported, for example `chooseArbiter`, `webOfTrustArbiterTrust`, `issueRulingCredential`, `publishRuling`, `registryRulingSource` and `overchargeV1`.
+  - The contract `RulingRegistry` is gone, with `deployRulingRegistry`, `RULING_REGISTRY_ABI` and the name `rulingRegistry` in a deployment. A deployment has three contracts.
+  - An agent's score is the score of its credential's issuer. `trustEvaluator` takes no `rulings`, and its details have no `issuerScore`, `rulings` or `ignoredRulings`. `W_AGENT`, `rulingFactor` and `agentScoreAfterRulings` are gone.
+  - Agent Cards have no `acceptedArbiters`. The params of a card are strict, so a card that still declares it is refused with `invalid extension params`.
+  - The terms `arbiters` and `arbiter` of a delegation have no meaning any more, and the reason `arbiter not accepted` is gone.
+  - The older behaviour factor is gone too: `DisputeRulingCredential`, `issueDisputeRuling`, `rulingsBehaviourSource`, `behaviourFactor`, their types and constants, and the option `behaviour` of `trustEvaluator`.
+- **Inclusion checks take the signed record, not its hash.**
+  - `verifyInclusion`, `rootFromInclusionProof`, `nestedRootOf` and `verifyNestedInclusion` compute the leaf hash themselves, so an internal node can never pass as a leaf. Roots and proofs do not change.
+  - The compiler does not notice an old call, since a record and a hash are both strings. Given a hash, `verifyInclusion` and `verifyNestedInclusion` now return `false`.
+- **Evidence is for an audit.**
+  - A bundle proves an answer of an agent, no longer any message. It gains the `request` it answers and, for a delegated action, the `delegations`, the `mandate` that an approval narrows and the agent's `card`. Bundles of the previous version do not verify.
+  - `buildEvidence` finds all of them in the coordinator's log. The entry that logs a delegation must therefore hold the agent's signed card too, as `card`.
+  - `verifyEvidence` makes every check it can and lists the ones that fail, instead of stopping at the first. New: `evidenceReport` and the command `verify-evidence`.
+- **Co-signing is stricter.** An agent refuses a root unless its whole conversation is under it. An earlier root of the conversation is refused with `not the root of the whole conversation`.
 - **Levels of risk replace the thresholds by amount.**
   - Removed: `TrustThresholds`, `DEFAULT_TRUST_THRESHOLDS`, `ActionRisk`, `thresholdFor`, `raiseThresholds` and the old `RiskLevel` (`quote`, `booking`, `high value`).
   - Also removed: the constraints `highValueAbove`, `minTrustQuote`, `minTrustBooking` and `minTrustHighValue`, with `TRUST_THRESHOLD_CONSTRAINTS`, `trustThresholdConstraints` and `trustThresholdsOf`.
   - Use [`risk.ts`](src/risk.ts) instead: `assessRisk`, `assessPerAgent`, `bookingRisk`, `effectiveLevel` and `BARS`. `RiskLevel` is now `low`, `medium` or `high`. A mandate records the facts, the levels and the user's changes in its signed `terms`.
-- **Rulings in the `RulingRegistry` replace the behaviour factor.**
-  - Removed: `DisputeRulingCredential` (`DISPUTE_RULING_CREDENTIAL_TYPE`, `issueDisputeRuling`, `RulingInput`, `RulingOutcome`), `rulingsBehaviourSource`, `RulingsBehaviourOptions`, `BehaviourPolicy`, `DEFAULT_BEHAVIOUR_POLICY`, `behaviourFactor`, `BehaviourRecord` and `BehaviourSource`.
-  - Use [`rulings.ts`](src/rulings.ts) instead: `issueRulingCredential`, `publishRuling`, `revokeRuling` and `registryRulingSource`, with `webOfTrustArbiterTrust` from [`arbiters.ts`](src/arbiters.ts).
-  - `trustEvaluator` takes `rulings` (a `RulingSource`) instead of `behaviour`.
-  - The agent score is `agentScoreAfterRulings(issuerScore, [t₁, t₂, …])`, with one t per ruling that counts.
-- **A fourth contract.** The deployment includes `rulingRegistry` (`deployRulingRegistry`; `TrustContractName` gains `'rulingRegistry'`).
-- **Terms and arbiters.**
-  - A delegation may carry signed `terms` (`DelegationTerms`), which the chain rules do not narrow.
-  - A root lists the user's arbiters (`terms.arbiters`), and a delegation names the arbiter of its engagement (`terms.arbiter`).
-  - Agent Cards may declare `acceptedArbiters`. A server that declares them refuses a chain whose arbiter it does not accept, or that the root does not list, with the new reason `arbiter not accepted`.
+- **Terms.** A delegation may carry signed `terms` (`DelegationTerms`), which the chain rules do not narrow. The term `narrows` names the root that an approval narrows.
 - **Constraints.** The vocabulary gains the type `boolean`, e.g. `refundable` with the rule `equal`.
 - **Development keys.** Keys derived from Hardhat's public mnemonic are refused on any chain other than 31337 (`assertDevelopmentChain`, `assertLocalChain`, `isHardhatDevelopmentKey`).
-- **The example** asks for a cap per booking instead of one budget. Alice signs one root per part. The planner's `book` tool is replaced by `propose_plan` and `execute_plan`, and Alice's wallet gains the command `approve`.
+- **The example** asks for a cap per booking instead of one budget. Alice signs one root per part. The planner's `book` tool is replaced by `propose_plan` and `execute_plan`, and Alice's wallet gains the command `approve`. `trip:audit` replaces `trip:dispute` and `trip:arbiter`.
 
 ## References
 

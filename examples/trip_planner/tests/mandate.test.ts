@@ -38,8 +38,6 @@ import { verifyApprovals } from '../assistant/approval.js'
 import { type DelegationTarget, issueTaskDelegations, planDelegation, type PlannedDelegation } from '../assistant/delegations.js'
 import { mandateRequestFrom, type MandateProposal } from '../assistant/extract.js'
 import { type MandateInfo, verifySignedMandate } from '../assistant/mandate.js'
-import { mandateArbiters } from '../assistant/policy.js'
-import { arbiterCardUrl } from '../issuers/web.js'
 import { type World, setupWorld } from '../issuers/setup.js'
 import { approvalConstraints, approvePlan, assessPlan, type PlanRequest, type PlanReview, type SignedApproval } from '../wallet/approval.js'
 import { APPROVAL_QUESTION, DECLINED_EXIT_CODE, REVIEW_QUESTION } from '../wallet/cli.js'
@@ -178,7 +176,7 @@ describe("Alice's mandate and the assistant's delegations", { timeout: 240_000 }
     alice = await openWorldActor(world.deployment, 'alice')
     assistant = await openWorldActor(world.deployment, 'assistant')
     statusChecker = createStatusChecker({ provider: assistant.actor.provider, chainId: world.deployment.network.chainId })
-    request = mandateRequestFrom(PROPOSAL, { delegate: world.deployment.dids.assistant, arbiters: mandateArbiters(world.deployment) })
+    request = mandateRequestFrom(PROPOSAL, { delegate: world.deployment.dids.assistant })
   })
 
   after(async () => {
@@ -200,25 +198,20 @@ describe("Alice's mandate and the assistant's delegations", { timeout: 240_000 }
       '               2. A hotel, which may be non-refundable, for at most €450. Risk: high.',
       '               3. A refundable tour, for at most €80. Risk: low.',
       '  Quotes:      The total in another currency; nothing is spent.',
-      `  Disputes:    settled by Consumer Arbitration Board (${dids.arbiter})`,
       '  Valid until: 8 December 2026, 10:00 UTC (7 days)',
       '  Revocable:   yes, by Alice, at any time',
     ])
-    // The context, an optional part with days of its own, a lowering, several arbiters.
+    // The context, an optional part with days of its own, a lowering.
     const other: MandateRequest = {
       ...request,
       context: ['lastMinute', 'forAnotherPerson'],
       components: [{ ...request.components[2]!, required: false, dates: { from: '2026-12-13', to: '2026-12-13' } }, { ...request.components[3]!, required: false }],
-      arbiters: [...request.arbiters, { did: dids['tourism-board'], name: 'Tourism Board' }],
     }
     const lowered = plannedRoots(other, 'urn:uuid:test', { tour: { from: 'medium', to: 'low', warning: loweringWarning('tour', 'medium', 'low')[0]! } })
-    assert.deepEqual(renderMandate(other, lowered, view).slice(4, 11), [
+    assert.deepEqual(renderMandate(other, lowered, view).slice(4, 8), [
       '  Bookings:    1. A refundable tour, on 13 December 2026, for at most €80. Optional: the trip goes ahead without it. Risk: low, lowered by you from medium.',
       '  Quotes:      The total in another currency; nothing is spent. Optional.',
       '  Context:     the trip is last-minute and for someone else: every booking counts as riskier.',
-      '  Disputes:    settled by the first of these that the agent accepts:',
-      `               1. Consumer Arbitration Board (${dids.arbiter})`,
-      `               2. Tourism Board (${dids['tourism-board']})`,
       '  Valid until: 8 December 2026, 10:00 UTC (7 days)',
     ])
   })
@@ -236,11 +229,6 @@ describe("Alice's mandate and the assistant's delegations", { timeout: 240_000 }
       '  currency:    currency.quote; traveller Alice, city London, dates 2026-12-12 to 2026-12-14',
       "               a quote: bar 0.5 = 0.85^4 rounded down: at most 4 strong endorsements between an anchor of the assistant and the agent's issuer",
     ])
-  })
-
-  it("proposes the arbiters of the assistant's configuration, with their card", () => {
-    const { dids, issuersWebPort } = world.deployment
-    assert.deepEqual(request.arbiters, [{ did: dids.arbiter, name: 'Consumer Arbitration Board', cardUrl: arbiterCardUrl(issuersWebPort) }])
   })
 
   it('refuses requests it cannot show faithfully, before showing anything', async () => {
@@ -264,10 +252,6 @@ describe("Alice's mandate and the assistant's delegations", { timeout: 240_000 }
       [{ ...request, context: ['vip'] }, /context: unknown factor "vip"/],
       [{ ...request, validityDays: 90 }, /validityDays must be a whole number of days from 1 to 30/],
       [{ ...request, delegate: 'the assistant' }, /delegate must be a DID/],
-      [{ ...request, arbiters: [] }, /arbiters: the arbiters must be a non-empty list/],
-      [{ ...request, arbiters: [{ ...request.arbiters[0]!, name: 'Board\n  Bookings:    none' }] }, /an arbiter name must be a short plain text/],
-      // Alice's address book knows the Board, not an "arbiter" with the hotel's DID.
-      [{ ...request, arbiters: [{ did: world.deployment.dids.hotel, name: 'Consumer Arbitration Board' }] }, /unknown arbiter "Consumer Arbitration Board"/],
     ]
     const wallet = alicesWallet([])
     for (const [value, error] of cases) {
@@ -330,8 +314,7 @@ describe("Alice's mandate and the assistant's delegations", { timeout: 240_000 }
       assert.equal(terms.required, true)
       assert.equal(terms.risk?.level, want.level)
       assert.equal(terms.technical.bar, want.bar)
-      // The arbiters are signed in the root of each booking; a quote has none.
-      assert.deepEqual(terms.arbiters, want.level ? request.arbiters : undefined)
+      assert.deepEqual(Object.keys(terms), ['mandateId', 'component', 'required', ...(want.level ? ['risk'] : []), 'technical'])
       assert.equal(delegation.expiresAt - delegation.issuedAt, 7 * DAY)
       assert.equal(Number(delegation.credential.credentialStatus?.statusListIndex), outcome.statusIndex, 'one status entry for all the roots')
     }
@@ -425,7 +408,7 @@ describe("Alice's mandate and the assistant's delegations", { timeout: 240_000 }
     const other = await alicesWallet(['sign']).sign(request)
     assert.ok(other.signed)
     const mixed = { ...signed, roots: signed.roots.map((r) => (r.component === 'hotel' ? other.roots[1]! : r)) }
-    assert.equal(await check(mixed), 'the root of the hotel: its terms (id, part, arbiters, risk, bar) are not those the rule gives the request')
+    assert.equal(await check(mixed), 'the root of the hotel: its terms (id, part, risk, bar) are not those the rule gives the request')
     // Another cap than the one the assistant asked for.
     const cheaper = { ...request, components: request.components.map((c) => (c.component === 'hotel' ? { ...c, cap: eur(400) } : c)) }
     assert.equal(await check(signed, cheaper), 'the root of the hotel: its constraints are not those of the request')
@@ -675,7 +658,7 @@ describe("Alice's mandate and the assistant's delegations", { timeout: 240_000 }
         assert.deepEqual(approval.actions, root.actions)
         // The root's constraints (the flight stays refundable), narrowed to the booking and pinned to its offer and agent.
         assert.deepEqual(approval.constraints, { ...root.constraints, maxAmount: booking.price, dates: booking.dates, offerId: booking.offerId, agent: booking.agent })
-        assert.deepEqual(approval.terms, { narrows: root.hash, mandateId: signed.mandateId, component: booking.component, required: true, arbiters: request.arbiters })
+        assert.deepEqual(approval.terms, { narrows: root.hash, mandateId: signed.mandateId, component: booking.component, required: true })
         assert.equal(approval.expiresAt, root.expiresAt)
         assert.deepEqual(approval.credential.credentialStatus, root.credential.credentialStatus, 'revoking the mandate revokes the approval')
       }
@@ -712,7 +695,7 @@ describe("Alice's mandate and the assistant's delegations", { timeout: 240_000 }
             onBehalfOf: signer.identifier.did,
             actions: [...roots.hotel.actions],
             constraints: approvalConstraints(roots.hotel.constraints, booking),
-            terms: { narrows: roots.hotel.hash, mandateId: signed.mandateId, component: 'hotel', required: true, arbiters: request.arbiters },
+            terms: { narrows: roots.hotel.hash, mandateId: signed.mandateId, component: 'hotel', required: true },
             expirationDate: new Date(roots.hotel.expiresAt),
             ...(options.status === false || !status ? {} : { credentialStatus: status }),
           }),
@@ -722,7 +705,7 @@ describe("Alice's mandate and the assistant's delegations", { timeout: 240_000 }
       // Alice approved the hotel at €390: not at another price.
       assert.equal(await check(approvals, withBooking('hotel', { price: eur(380) })), 'the approval of the hotel: its constraints are not the booking of the plan')
       // Her approval of the flight, given for the hotel.
-      assert.equal(await check(forHotel(approvals[0]!.jwt)), 'the approval of the hotel: its terms (the root it narrows, the mandate, the part, the arbiters) are not those of the plan')
+      assert.equal(await check(forHotel(approvals[0]!.jwt)), 'the approval of the hotel: its terms (the root it narrows, the mandate, the part) are not those of the plan')
       assert.equal(await check(forHotel(await signHotel(assistant, { status: false }))), 'the approval of the hotel: signed by another principal')
       assert.equal(
         await check(forHotel(await signHotel(alice, { status: false }))),
@@ -791,7 +774,6 @@ describe("Alice's mandate and the assistant's delegations", { timeout: 240_000 }
       name: AGENTS[agent].name,
       action,
       schemas: actionSchemasOf(AGENTS[agent].skill),
-      arbiter: world.deployment.dids.arbiter,
     })
     const plan = (): PlannedDelegation[] =>
       BOOKINGS.map(({ agent, service, action }) => {
@@ -813,7 +795,6 @@ describe("Alice's mandate and the assistant's delegations", { timeout: 240_000 }
             statusChecker: createStatusChecker({ provider: agentActor.actor.provider, chainId: world.deployment.network.chainId }),
             maxDepth: 2,
             ledger: new SpendingLedger(),
-            acceptedArbiters: AGENTS[agent].acceptedArbiters.map((arbiter) => world.deployment.dids[arbiter]),
           },
         )
       } finally {
@@ -847,12 +828,11 @@ describe("Alice's mandate and the assistant's delegations", { timeout: 240_000 }
         assert.equal(parsed.delegation.parent, roots[service].hash, 'the root of its own part')
         assert.equal(parsed.delegation.taskId, taskId)
         assert.deepEqual(parsed.delegation.actions, [action])
-        assert.deepEqual(parsed.delegation.terms, { arbiter: world.deployment.dids.arbiter })
+        assert.equal(parsed.delegation.terms, undefined)
         assert.ok(parsed.delegation.expiresAt - parsed.delegation.issuedAt <= 3600 * 1000)
         const result = await agentCheck(agent, [roots[service].jwt, d1.jwt], d1, taskId, action, { ...planned[i]!.constraints, maxAmount: eur(price) })
         assert.equal(result.ok, true, `${agent}: ${result.reason} ${JSON.stringify(result.details)}`)
         assert.deepEqual(result.reservation?.amount, eur(price))
-        assert.equal(result.arbiter, world.deployment.dids.arbiter)
       }
     })
 
@@ -870,7 +850,7 @@ describe("Alice's mandate and the assistant's delegations", { timeout: 240_000 }
       assert.match(JSON.stringify(nonRefundable.details), /refundable/)
     })
 
-    it("refuses a plan the root cannot back, that an agent's schema cannot check, or with an arbiter the root does not list", () => {
+    it("refuses a plan the root cannot back, or that an agent's schema cannot check", () => {
       const errorsOf = (root: Delegation, target: DelegationTarget) => {
         const planned = planDelegation(root, target)
         assert.equal(planned.ok, false)
@@ -881,10 +861,6 @@ describe("Alice's mandate and the assistant's delegations", { timeout: 240_000 }
       assert.match(errorsOf(roots.flight, narrow), /Flight Booking Agent, flight\.book: parent: unknown constraint "traveller"/)
       assert.match(errorsOf(roots.flight, { ...targetOf('currency', ACTION.flight) }), /no schema for the action "flight\.book"/)
       assert.match(errorsOf(roots.hotel, targetOf('flight', ACTION.flight)), /flight\.book/)
-      assert.match(
-        errorsOf(roots.flight, { ...targetOf('flight', ACTION.flight), arbiter: world.deployment.dids['tourism-board'] }),
-        new RegExp(`Flight Booking Agent: the root does not list the arbiter ${escape(world.deployment.dids['tourism-board'])}`),
-      )
     })
 
     it('revokes the mandate from the wallet, every root and approval in one transaction: the assistant, the agents and the wallet then refuse it', async () => {

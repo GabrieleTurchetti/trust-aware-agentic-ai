@@ -4,17 +4,15 @@
  *
  * Every check of the trust layer happens before an agent runs, in the SSI
  * server of the library: the caller's signature over the agent's nonce, and
- * for a booking the delegation chain Alice → AI Assistant → agent, the
- * arbiter it names (one the agent accepts, among those of Alice's mandate)
- * and the reservation of the amount under its budgets. The agent reads what
- * was verified (`verifiedCaller`) and checks only its own business: the offer
+ * for a booking the delegation chain Alice → AI Assistant → agent and the
+ * reservation of the amount under its budgets. The agent reads what was
+ * verified (`verifiedCaller`) and checks only its own business: the offer
  * exists, its price fits in the amount the request authorizes, it can be
  * refunded if the chain requires it (`refundable: true`), and, under Alice's
  * approval of a plan (D0′), it is the offer and the agent the approval pins,
- * booked once only. Its confirmation names the arbiter of the booking. A
- * refusal fails the task, which releases the reservation. The caller that
- * made a refundable booking may cancel it, in its task: the compensation of
- * a plan that could not be completed.
+ * booked once only. A refusal fails the task, which releases the
+ * reservation. The caller that made a refundable booking may cancel it, in
+ * its task: the compensation of a plan that could not be completed.
  *
  * The requests come as JSON: ADK hands the agent the data part of the A2A
  * message as JSON text.
@@ -51,8 +49,6 @@ export interface ConfirmationAnswer {
   city: string
   dates: DateRange
   refundable: boolean
-  /** DID of the arbiter of disputes about the booking, as the verified chain names it. */
-  arbiter?: string
   /** The hash of Alice's approval (D0′) the booking was made under, if any. */
   approval?: string
 }
@@ -181,7 +177,6 @@ export function answerRequest(
       city: offer.city,
       dates: offer.dates,
       refundable: offer.refundable,
-      ...(verified?.arbiter ? { arbiter: verified.arbiter } : {}),
       ...(approval ? { approval } : {}),
     }
     context.bookings.add({

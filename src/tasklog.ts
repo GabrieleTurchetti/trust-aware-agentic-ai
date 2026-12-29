@@ -34,7 +34,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Actor } from './actor.js'
 import { canonicalJson, fromBase64url, type ProofPurpose, signJws, verifyJws } from './jws.js'
-import { type InclusionProof, inclusionProof, isMerkleHash, leafHash, merkleRoot, type MerkleHash, rootFromInclusionProof } from './merkle.js'
+import { type InclusionProof, inclusionProof, isMerkleHash, leafHash, merkleRoot, type MerkleHash, rootFromInclusionProof, verifyInclusion } from './merkle.js'
 import { REASON } from './verification.js'
 
 /** Kinds of leaves of the task trees. */
@@ -400,25 +400,24 @@ export function proveNested(log: TaskLog, taskId: string, client: string, server
 }
 
 /**
- * The task root a nested proof leads to from a leaf, or why it leads
- * nowhere. The subtree-root leaf is only read here: who signed it, and with
- * which key, is for the caller to check.
+ * The task root a nested proof leads to from a message (the signed record
+ * itself), or why it leads nowhere. The subtree-root leaf is only read here:
+ * who signed it, and with which key, is for the caller to check.
  */
-export function nestedRootOf(leaf: MerkleHash, proof: NestedInclusionProof): { ok: true; root: MerkleHash; subtree: LogClaims } | { ok: false; reason: string } {
+export function nestedRootOf(record: string, proof: NestedInclusionProof): { ok: true; root: MerkleHash; subtree: LogClaims } | { ok: false; reason: string } {
   const subtree = readRecord(proof.subtreeRoot)
   if (subtree?.kind !== 'subtree-root') return { ok: false, reason: 'not a subtree root' }
-  const inner = rootFromInclusionProof(leaf, proof.inner)
-  if (inner === undefined || inner !== subtree.root || proof.inner.size !== subtree.size) {
+  if (!verifyInclusion(record, proof.inner, subtree.root!) || proof.inner.size !== subtree.size) {
     return { ok: false, reason: 'the leaf is not in the conversation of the subtree root' }
   }
-  const root = rootFromInclusionProof(leafHash(proof.subtreeRoot), proof.outer)
+  const root = rootFromInclusionProof(proof.subtreeRoot, proof.outer)
   if (root === undefined) return { ok: false, reason: 'invalid proof from the subtree root' }
   return { ok: true, root, subtree }
 }
 
-/** Whether a nested proof leads from `leaf` to `root`. */
-export function verifyNestedInclusion(leaf: MerkleHash, proof: NestedInclusionProof, root: MerkleHash): boolean {
-  const result = nestedRootOf(leaf, proof)
+/** Whether a nested proof leads from a message (the signed record itself) to `root`. */
+export function verifyNestedInclusion(record: string, proof: NestedInclusionProof, root: MerkleHash): boolean {
+  const result = nestedRootOf(record, proof)
   return result.ok && result.root === root
 }
 

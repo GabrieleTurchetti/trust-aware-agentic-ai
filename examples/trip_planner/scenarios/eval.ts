@@ -46,7 +46,6 @@ import { launchAgents, stopAgents } from '../agents/launcher.js'
 import { issueTaskDelegations, planDelegation } from '../assistant/delegations.js'
 import { mandateRequestFrom } from '../assistant/extract.js'
 import type { Narrator } from '../assistant/planner.js'
-import { mandateArbiters } from '../assistant/policy.js'
 import { serveIssuersWeb } from '../issuers/web.js'
 import { signMandate } from '../wallet/mandate.js'
 import { keyStoreSecret, openWorldActor } from '../world/actors.js'
@@ -220,7 +219,6 @@ export async function runEval(options: EvalOptions): Promise<{ report: EvalRepor
     { transaction: 'deploy ERC-1056 registry', gas: Number(deployment.deploymentGas.registry) },
     { transaction: 'deploy StatusList', gas: Number(deployment.deploymentGas.statusList) },
     { transaction: 'deploy TaskAnchor', gas: Number(deployment.deploymentGas.taskAnchor) },
-    { transaction: 'deploy RulingRegistry', gas: Number(deployment.deploymentGas.rulingRegistry) },
     ...Object.entries(deployment.serviceGas).map(([agent, g]) => ({ transaction: `AgentCard service (${nameOfDid(deployment.dids, deployment.dids[agent as keyof typeof deployment.dids])})`, gas: Number(g) })),
     ...Object.entries(deployment.endorsementServiceGas).map(([issuer, g]) => ({ transaction: `EndorsementList service (${nameOfDid(deployment.dids, deployment.dids[issuer as keyof typeof deployment.dids])})`, gas: Number(g) })),
     ...deployment.revocations.map((r) => ({ transaction: `revocation (status list, ${r.issuer})`, gas: Number(r.gasUsed) })),
@@ -275,7 +273,7 @@ async function measureDelegationChain(deployment: Deployment, trip: TripOutcome,
   const alice = await openWorldActor(deployment, 'alice')
   let jwt: string
   try {
-    const request = mandateRequestFrom(trip.proposal, { delegate: deployment.dids.assistant, arbiters: mandateArbiters(deployment) })
+    const request = mandateRequestFrom(trip.proposal, { delegate: deployment.dids.assistant })
     const signed = await signMandate(alice, deployment, request, {
       nameOf: (did) => nameOfDid(deployment.dids, did),
       review: async () => 'sign',
@@ -299,7 +297,6 @@ async function measureDelegationChain(deployment: Deployment, trip: TripOutcome,
       name: AGENTS.hotel.name,
       action: ACTION.hotel,
       schemas: actionSchemasOf(SKILL.hotel),
-      arbiter: deployment.dids.arbiter,
     })
     if (!plan.ok) throw new Error(plan.errors.join('; '))
     d1jwt = (await issueTaskDelegations(assistant, deployment, [plan.delegation], taskId))[0]!.jwt
@@ -325,7 +322,7 @@ async function measureDelegationChain(deployment: Deployment, trip: TripOutcome,
           contextId: taskId,
           authorization: d1.delegation.hash,
         },
-        { schemas: actionSchemasOf(SKILL.hotel), statusChecker, maxDepth: 2, acceptedArbiters: [deployment.dids.arbiter] },
+        { schemas: actionSchemasOf(SKILL.hotel), statusChecker, maxDepth: 2 },
       )
       if (!result.ok) throw new Error(`the chain does not verify: ${result.reason}`)
       times.push(result.durationMs)

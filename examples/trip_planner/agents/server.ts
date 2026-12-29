@@ -1,9 +1,8 @@
 /**
  * One agent served over A2A with the SSI extension: its own Veramo agent and
- * keys, its credential, its signed Agent Card with the schema of its action,
- * what it requires from callers and the arbiters it accepts, its status
- * checker, and its spending ledger, task log and bookings in the data
- * folder.
+ * keys, its credential, its signed Agent Card with the schema of its action
+ * and what it requires from callers, its status checker, and its spending
+ * ledger, task log and bookings in the data folder.
  */
 import path from 'node:path'
 import { createStatusChecker, SpendingLedger, TaskLog } from 'trust-aware-agentic-ai'
@@ -27,8 +26,6 @@ export interface AgentServerOptions {
   trust: boolean
   /** Receives one readable line per SSI message handled. */
   log?: (line: string) => void
-  /** DIDs of the arbiters it accepts, instead of those of its profile (for tests). */
-  acceptedArbiters?: string[]
   /** For tests: the agent refuses every booking, with this reason. */
   failBookings?: string
 }
@@ -65,7 +62,6 @@ export async function startAgentServer(deployment: Deployment, id: AgentId, opti
       credentials,
       callerRequirements: callerRequirements(profile.skill),
       actions: actionSchemasOf(profile.skill),
-      acceptedArbiters: options.acceptedArbiters ?? profile.acceptedArbiters.map((arbiter) => deployment.dids[arbiter]),
       statusChecker: createStatusChecker({ provider: actor.provider, chainId: deployment.network.chainId }),
       ledger: new SpendingLedger({ stateFile: files.ledger }),
       taskLog: new TaskLog({ dir: files.taskLog }),

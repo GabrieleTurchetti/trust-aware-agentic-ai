@@ -130,6 +130,15 @@ function fullId(did: string, id: string): string {
   return id.startsWith('#') ? `${did}${id}` : id
 }
 
+/** The verification methods the document lists for `purpose`, by reference or embedded. */
+function verificationMethodsOf(document: DIDDocument, purpose: ProofPurpose): VerificationMethod[] {
+  return (document[purpose] ?? []).flatMap((entry) => {
+    if (typeof entry !== 'string') return [entry]
+    const method = (document.verificationMethod ?? []).find((vm) => fullId(document.id, vm.id) === fullId(document.id, entry))
+    return method ? [method] : []
+  })
+}
+
 /**
  * The verification method `kid` of the document, provided the document lists
  * it for `purpose` (by reference or embedded).
@@ -139,13 +148,20 @@ export function findVerificationMethod(
   kid: string,
   purpose: ProofPurpose = 'assertionMethod',
 ): VerificationMethod | undefined {
-  const references = document[purpose] ?? []
-  const embedded = references.find(
-    (r): r is VerificationMethod => typeof r !== 'string' && fullId(document.id, r.id) === kid,
-  )
-  if (embedded) return embedded
-  if (!references.some((r) => typeof r === 'string' && fullId(document.id, r) === kid)) return undefined
-  return (document.verificationMethod ?? []).find((vm) => fullId(document.id, vm.id) === kid)
+  return verificationMethodsOf(document, purpose).find((vm) => fullId(document.id, vm.id) === kid)
+}
+
+/**
+ * Whether a compact JWS is signed with a key that `document` lists for
+ * `purpose`: for a JWT credential, whose header does not name its key.
+ */
+export function signedWithKeyOf(document: DIDDocument, jws: string, purpose: ProofPurpose = 'assertionMethod'): boolean {
+  try {
+    verifyJWS(jws, verificationMethodsOf(document, purpose))
+    return true
+  } catch {
+    return false
+  }
 }
 
 function parseHeader(encoded: string): JwsHeader | undefined {

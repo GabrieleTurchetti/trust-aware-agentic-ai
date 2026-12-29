@@ -20,8 +20,6 @@ import {
   type DateRange,
   type Delegation,
   type LevelOverride,
-  type MandateArbiter,
-  mandateArbitersOf,
   type StatusChecker,
   verifyMandate,
 } from 'trust-aware-agentic-ai'
@@ -42,8 +40,6 @@ export interface MandatePart {
   risk?: BookingRisk
   /** The lowest agent score accepted for the part. */
   bar: number
-  /** Bookings: the arbiters of disputes, in Alice's order. */
-  arbiters: MandateArbiter[]
 }
 
 /** Alice's mandate: the verified roots with the trust layer, its unsigned facts in the baseline. */
@@ -69,7 +65,6 @@ function partOf(root: PlannedRoot, delegation?: Delegation): MandatePart {
     constraints: structuredClone(delegation ? (delegation.constraints as ConstraintSet) : root.constraints),
     ...(terms.risk ? { risk: terms.risk } : {}),
     bar: terms.risk ? BARS[terms.risk.level] : BARS.quote,
-    arbiters: (delegation ? mandateArbitersOf(delegation.terms) : terms.arbiters) ?? [],
   }
 }
 
@@ -125,7 +120,7 @@ export async function verifySignedMandate(
     if (delegation.issuer !== delegations[0]!.issuer) return fail(`${where}: signed by another principal`)
     if (!isDeepStrictEqual(delegation.actions, root.actions)) return fail(`${where}: actions ${delegation.actions.join(', ')}, not ${root.actions.join(', ')}`)
     if (!isDeepStrictEqual(delegation.constraints, root.constraints)) return fail(`${where}: its constraints are not those of the request`)
-    if (!isDeepStrictEqual(delegation.terms, root.terms)) return fail(`${where}: its terms (id, part, arbiters, risk, bar) are not those the rule gives the request`)
+    if (!isDeepStrictEqual(delegation.terms, root.terms)) return fail(`${where}: its terms (id, part, risk, bar) are not those the rule gives the request`)
   }
   return {
     ok: true,

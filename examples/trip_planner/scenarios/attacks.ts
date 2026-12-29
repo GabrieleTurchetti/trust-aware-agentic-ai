@@ -74,7 +74,7 @@ import { agentFiles } from '../agents/server.js'
 import { INJECTION_ATTEMPTS } from '../assistant/assistant.js'
 import { issueTaskDelegations, planDelegation } from '../assistant/delegations.js'
 import { componentOf, type Narrator } from '../assistant/planner.js'
-import { assistantTrustPolicy, assistantWebOfTrust, mandateArbiters } from '../assistant/policy.js'
+import { assistantTrustPolicy, assistantWebOfTrust } from '../assistant/policy.js'
 import { setupWorld } from '../issuers/setup.js'
 import { serveIssuersWeb } from '../issuers/web.js'
 import { signMandate } from '../wallet/mandate.js'
@@ -233,7 +233,7 @@ export async function runAttacks(options: AttacksOptions): Promise<AttacksReport
       const alice = await openWorldActor(deployment, 'alice')
       let d0jwt: string
       try {
-        const request = mandateRequestFrom(trip.proposal, { delegate: dids.assistant, arbiters: mandateArbiters(deployment) })
+        const request = mandateRequestFrom(trip.proposal, { delegate: dids.assistant })
         const signed = await signMandate(alice, deployment, request, { nameOf: name, review: async () => 'sign', confirmLowering: async () => false })
         if (!signed.signed) throw new Error('the mandate was not signed')
         const root = signed.roots.find((r) => r.component === 'flight')
@@ -245,7 +245,7 @@ export async function runAttacks(options: AttacksOptions): Promise<AttacksReport
       const d0 = parseDelegation(d0jwt)
       if (!d0.ok) throw new Error('invalid mandate')
       const agent: VerifiedAgent = await verify(dids.flight, SKILL.flight)
-      const plan = planDelegation(d0.delegation, { did: dids.flight, name: AGENTS.flight.name, action: ACTION.flight, schemas: actionSchemasOf(SKILL.flight), arbiter: dids.arbiter })
+      const plan = planDelegation(d0.delegation, { did: dids.flight, name: AGENTS.flight.name, action: ACTION.flight, schemas: actionSchemasOf(SKILL.flight) })
       if (!plan.ok) throw new Error(plan.errors.join('; '))
       const [d1] = await issueTaskDelegations(assistant, deployment, [plan.delegation], taskId)
       const parts = [{ kind: 'data' as const, data: actionData(ACTION.flight, { ...(d0.delegation.constraints as ConstraintSet), maxAmount: { amount: 320, currency: 'EUR' } }, { offerId: 'FBA-FCO-LHR-1212' }) }]
@@ -302,11 +302,12 @@ export async function runAttacks(options: AttacksOptions): Promise<AttacksReport
         .entries(trip.taskId)
         .find((e) => e.claims.kind === 'response' && e.claims.step === 'booking' && e.claims.iss === dids.hotel)!
       const evidence = await buildEvidence(assistant.actor, log, { taskId: trip.taskId, coordinator: dids.assistant, server: dids.hotel, leaf: confirmation.hash, anchor: anchorLocation })
-      const arbiter = await openWorldActor(deployment, 'arbiter')
+      // The auditor can be anyone: it holds no key, and reads the chain on a connection of its own.
+      const auditor = await createActor({ name: 'auditor', dataDir: path.join(deployment.dataDir, 'auditor'), ethr: deployment.network, fresh: true })
       try {
-        const verified = await verifyEvidence(arbiter.actor, evidence, { anchor: anchorLocation })
-        const forged = await verifyEvidence(arbiter.actor, { ...evidence, payload: [{ kind: 'text', text: '{"type":"confirmation","price":{"amount":520,"currency":"EUR"}}' }] }, { anchor: anchorLocation })
-        step(`  the confirmation, its key at the anchor's block, its proof and the hotel's co-signature: ${verified.reason}`)
+        const verified = await verifyEvidence(auditor, evidence, { anchor: anchorLocation })
+        const forged = await verifyEvidence(auditor, { ...evidence, payload: [{ kind: 'text', text: '{"type":"confirmation","price":{"amount":520,"currency":"EUR"}}' }] }, { anchor: anchorLocation })
+        step(`  the confirmation, its key at the anchor's block, its proof, the hotel's co-signature and the delegations it was made under: ${verified.reason}`)
         step(`  the same leaf with another content: ${forged.reason}`)
         return {
           blocked: verified.ok && !forged.ok,
@@ -314,7 +315,7 @@ export async function runAttacks(options: AttacksOptions): Promise<AttacksReport
           detail: 'The hotel signed the confirmation with a key of its DID, signed the root of the conversation that holds it, and co-signed the anchored task root: it cannot deny it, nor claim it said anything else.',
         }
       } finally {
-        await arbiter.actor.close()
+        await auditor.close()
       }
     })
 
